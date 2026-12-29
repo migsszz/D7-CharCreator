@@ -72,6 +72,8 @@ class App:
             except (KeyError, ValueError):
                 raise g.CreatorError("There is no such picture.") from None
             return {"data": base64.b64encode(self.need().image(ident, kind)).decode("ascii")}
+        if path == "/api/voices":
+            return self.need().voice_list()
         if path == "/api/sound":
             try:
                 kind, ident, lang = query["kind"][0], int(query["id"][0]), query["lang"][0]
@@ -101,7 +103,15 @@ class App:
         if path == "/api/scenery":
             return self.need().scenery(body.get("spec"), body.get("move"))
         if path == "/api/sounds":
-            return self.need().heard(body.get("spec"), body.get("move"))
+            return self.need().heard(body.get("spec"), body.get("move"), body.get("enemy"), body.get("many") is True)
+        if path == "/api/screen":
+            return self.need().screen(body.get("spec"), body.get("move"))
+        if path == "/api/enemies":
+            return self.need().enemies(body.get("spec"), body.get("move"), body.get("enemy"), body.get("many") is True)
+        if path == "/api/enemy":
+            return self.need().enemy(body.get("enemy"))
+        if path == "/api/voice":
+            return self.need().voice(body.get("base"), body.get("voice"))
         if path == "/api/remove":
             self.need().remove(body.get("id"))
             return {}

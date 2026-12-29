@@ -125,7 +125,7 @@ def nmb(name, height, shape_names=("BS_Close", "Look_Up"), hair_joint="Hair1", k
     return out.write()
 
 
-def effect_model():
+def effect_model(more=()):
     """A skill scene: a glow that belongs to a node, a solid prop, a stand-in for the ground, and one lost texture."""
     out = Model.__new__(Model)
     out.data = b"NMB\0" + bytes(28)
@@ -147,7 +147,7 @@ def effect_model():
     out.draws = [(n, n and 2, n, 6, 0) for n in range(4)]
     out.mesh_draws = [(n, 1) for n in range(4)]
     out.shape_names, out.shape_ids = [], []
-    joints = [("Effect_Group", -1, 0), ("Root", 0, 0), ("Prop", 1, 0)]
+    joints = [("Effect_Group", -1, 0), ("Root", 0, 0), ("Prop", 1, 0)] + list(more)
     out.chunks = [(n, chunk(n, body)) for n, body in ((b"INFO", bytes(16)), (b"MATE", b""), (b"CLUS", b""),
                                                       (b"MESH", b""), (b"NODE", nodes(joints)), (b"EOFC", b""))]
     out.tail = b""
@@ -259,6 +259,39 @@ end
 return module
 """
 
+# A scene with places for two enemies
+STORM = b"""local module = {}
+function module.main(arg, waitArg)
+  ScreenFade(RENDER_STEP_PRIMAL, COLOR_BLACK, FadeMake(10))
+  ScreenFadeWait()
+  ModelAddModel(arg.actor, MODEL_SLOT_ACT, "Storm", 0, MODEL_ANIME_ACT_STORM_0201)
+  ScreenFade(RENDER_STEP_PRIMAL, COLOR_CLEAR_BLACK, FadeMake(4))
+  local camera = CameraGet("Main")
+  CameraAddLocalPos(camera, Vector3Make(0, 2, 0), FadeMake(4))
+  ScreenFadeWait()
+  SePlay(5, 1, 1)
+  CameraAddLocalPos(camera, Vector3Make(1, 0, 0), FadeMake(0))
+  CameraAddLocalViewAngle(camera, -5, FadeMake(2))
+  CameraSetVib(camera, true, {Vector3Make(0, 1, 0), 0, FadeMake(2)}, {Vector3Make(0, 0, 0), 2, FadeMake(2)})
+  for i = 1, #arg.target do
+    if UnitGetVoiceID(arg.baseTarget[i]) == CHARA_CLASS_BIG then
+      ObjectSetTraceOffset(arg.target[i], Vector3Make(0, -i, 0), FadeMake(3))
+    end
+  end
+  if arg.target[2] ~= nil then ObjectSetVisible(arg.target[2], false) end
+  Wait(2)
+  VoicePlayRandom(arg.baseTarget[1], VOICE_TYPE_DAMAGE, 1)
+  CameraResetLocalParam(camera, FadeMake(0))
+  CameraClearVib(camera)
+  ScreenFade(RENDER_STEP_PRIMAL, 0x80ff0000, FadeMake(0))
+  ScreenFade(RENDER_STEP_PRIMAL, ColorMake(255, 0, 51, 255), FadeMake(1))
+  ScreenFade(RENDER_STEP_PRIMAL, Mystery(), FadeMake(1))
+  ModelAnimeEndWait(arg.actor)
+  ScreenFade(RENDER_STEP_PRIMAL, COLOR_BLACK, FadeMake(10))
+end
+return module
+"""
+
 RED, BLUE, SKIN = 0xF800, 0x001F, 0xFF38
 
 
@@ -306,9 +339,16 @@ def assets():
                                           b"ModelReady(MODEL_ANIME_ACT_HERO_0101)")
     out["data/script/act_sword_01.lub"] = b"\x1bLua\x51\x04\x1dMODEL_ANIME_ACT_SWORD_0101_1\0\x04\x1dMODEL_ANIME_ACT_SWORD_0101_2\0"
     out["data/script/act_glow_03.lua"] = SCRIPT
+    out["data/script/act_storm_02.lua"] = STORM
+    out["data/act/STORM_0201.nmbm"] = wrapped(effect_model([
+        ("Target02", 0, 0), ("ActTarget", 3, 0), ("Target01", 0, 0), ("ActTarget", 5, 0), ("SeqTarget", 6, 0)]))
+    out["data/act/STORM_0201.nmba"] = wrapped(nmba({
+        "Camera01": turn, "Effect_Group|Target01|ActTarget": {16: [(0, 0, 5)]},
+        "Effect_Group|Target01|ActTarget|SeqTarget": {16: [(0, 0, 0), (0, .01, 0), (0, .01, 0)]}}, camera=[30]))
     out["data/act/test.ced"] = battle_map()
     out["data/act/sky/two.nltx"] = paint(BLUE, BLUE)
-    out["data/se/five.nlsd"] = out["data/voice/jp/00000008.nlsd"] = out["data/voice/en/00000020.nlsd"] = sound()
+    out["data/se/five.nlsd"] = out["data/voice/jp/00000008.nlsd"] = out["data/voice/en/00000020.nlsd"] = \
+        out["data/voice/en/00000023.nlsd"] = sound()
     for name, coat, hair in (("hero", RED, BLUE), ("mage", BLUE, RED)):
         for n in range(4):
             out[FOLDER + "%s_other_%d.nltx" % (name, n)] = paint(coat, hair)
@@ -379,24 +419,27 @@ INI = ("; settings\r\n[Recruit]\r\n; caf\xe9\r\n1200=10,max\r\n;1210=11,max\r\n\
 
 
 def tables(extra_characters=()):
-    klass = lambda i, ev: fields(t.CHARACLASS, dict(ID=i, enumName="C", name="c", refId=-1, charaId=i,
+    klass = lambda i, ev, tag="C": fields(t.CHARACLASS, dict(ID=i, enumName=tag, name="c", refId=-1, charaId=i,
                                                     equipId=[1, 2, 0, 0], evility=ev))
     help_row = lambda i: i32(i, i, 0) + loc("Brave") + i32(3) + loc("One.") + loc("Two.") + loc("") + i32(0, 0, 0, 0)
     return {
         "character": table([fields(t.CHARACTER, c) for c in (HERO, MAGE) + tuple(extra_characters)]),
-        "characlass": table([klass(10, [{"ID": 2, "learnLv": 77}]), klass(1010, [{"ID": 2, "learnLv": 50}])]),
+        "characlass": table([klass(10, [{"ID": 2, "learnLv": 77}]), klass(1010, [{"ID": 2, "learnLv": 50}]),
+                             klass(33, [], "CHARA_CLASS_BIG")]),
         "charahelp": table([help_row(10), help_row(1010)]),
         "model": table([model(100, 4), model(101, 4, "mage"), scene(900, "HERO_0101"), scene(901, "HERO_0101"),
-                        scene(902, "SWORD_0101_1"), scene(903, "SWORD_0101_2"), scene(904, "FIRE_0301"), sky(910)]),
+                        scene(902, "SWORD_0101_1"), scene(903, "SWORD_0101_2"), scene(904, "FIRE_0301"), scene(905, "STORM_0201"), sky(910)]),
         "modelinfo": table([modelinfo(100), modelinfo(101)]),
         "modelsequence": table([i32(100, *[0] * 4, 0, 105, 10000, *[0] * 17)]),
         "evility": table([evility(1, "Main"), evility(2, "Boost", "Gain <effect 1 1>%, up to <maxValue 1> (<cond 1 1 1>)."),
                           evility(3, "Magic"), evility(4, "Boss only", enemy=1)]),
         "act": table([act(500, "Slash", "act_hero_01", "act_hero_01_omit"), act(501, "Fire", "act_fire_03"),
-                      act(502, "Unused", "act_sword_01"), act(503, "Glow", "act_glow_03")]),
+                      act(502, "Unused", "act_sword_01"), act(503, "Glow", "act_glow_03"),
+                      act(504, "Storm", "act_storm_02")]),
         "se": table([i32(5) + text("SE_5") + i32(0, 0, 0, 0) + text("five.nlsd") + text("data/se/") + i32(100, 0, 0)]),
-        "voice": table([voice(7, 1), voice(8, 1), voice(20, 33, 0, 41), voice(21, 33, 0), voice(22, 1, 0)]),
-        "voicetype": table([i32(0) + text("VOICE_TYPE_ATTACK1") + text("") + i32(0), i32(1) + text("VOICE_TYPE_ATTACK2") + text("")]),
+        "voice": table([voice(7, 1), voice(8, 1), voice(20, 33, 0, 41), voice(21, 33, 0), voice(22, 1, 0), voice(23, 33, 18)]),
+        "voicetype": table([i32(0) + text("VOICE_TYPE_ATTACK1") + text("") + i32(0), i32(1) + text("VOICE_TYPE_ATTACK2") + text(""),
+                            i32(18) + text("VOICE_TYPE_DAMAGE") + text("")]),
         "wish": table([i32(1200) + text("W") + loc("Recruit") + i32(1)]),
     }
 

@@ -3,6 +3,7 @@ import json
 import random
 import struct
 import unittest
+from unittest import mock
 
 from d7cc import archive, game as g, looks, motion, scenery, script, sound, stage, texture
 from d7cc.archive import AssetError
@@ -366,6 +367,68 @@ class Looks(Case):
         for bad in (b"", fake.sound()[:-1], fake.sound(b"what")):
             with self.assertRaises(AssetError):
                 sound.read(bad, 1)
+
+    def test_screen(self):
+        out = self.game.screen(self.spec(1011), "504.0")
+        black, clear = [0, 0, 0, 1], [0, 0, 0, 0]
+        self.assertEqual(out["known"], True)
+        self.assertEqual(out["fades"], [[0, "color", black, 0], [0, "color", clear, 4], [6, "color", [0, 0, 1, 128 / 255], 0],
+                                        [6, "color", [1, 0, .2, 1], 1]])
+        self.assertEqual(out["camera"], [[0, "place", [0, 2, 0], 4], [4, "place", [1, 2, 0], 0], [4, "angle", [-5], 2],
+                                         [6, "place", [0, 0, 0], 0], [6, "angle", [0], 0]])
+        self.assertEqual(out["shakes"], [[4, True, [[0, "offset", [0, 1, 0], 2], [2, "offset", [0, 0, 0], 2]]], [6, False, []]])
+        self.assertEqual(self.game.screen(self.spec(1011), "501.0"), {"known": False, "fades": [], "camera": [], "shakes": []})
+
+    def test_enemies(self):
+        out = self.game.enemies(self.spec(1011), "504.0", 1011, True)
+        # Effect_Group, Target02, its place, Target01, its place, what it does
+        self.assertEqual((out["skeleton"]["parents"], out["targets"]), ([-1, 0, 1, 0, 3, 4], [[4, 5], [2, -1]]))
+        self.assertEqual(out["move"]["tracks"], [[4, 2, 1], [5, 2, 3]])
+        self.assertEqual(out["steps"], [[[4, "offset", [0, -1, 0], 3]], [[4, "offset", [0, -2, 0], 3], [4, "shown", False, 0]]])
+        one = self.game.enemies(self.spec(1011), "504.0", 10, False)  # not a large one
+        self.assertEqual((one["targets"], one["steps"]), ([[4, 5]], [[]]))
+        self.assertEqual(self.game.enemies(self.spec(1011), "503.0", 10, True)["targets"], [])
+        with self.assertRaises(g.CreatorError):
+            self.game.enemies(self.spec(1011), "504.0", 5, True)
+        with self.assertRaisesRegex(g.CreatorError, "enemies cannot be shown"):
+            self.game.enemies(self.spec(), "500.0", 10, True)
+
+        enemy = self.game.enemy(10)
+        self.assertEqual((enemy["scale"], enemy["stand"], enemy["damage"]), (1.1, None, None))  # one is damaged, one missing
+        with mock.patch.object(g, "STAND", 105):
+            self.assertEqual(self.game.enemy(10)["stand"]["frames"], 3)
+        self.assertEqual(len(enemy["model"]["draws"]), 2)
+        kinds = lambda *more: [s["ids"] for s in self.game.heard(self.spec(1011), "504.0", *more)["sounds"]]
+        self.assertEqual((kinds(), kinds(1011), kinds(1011, True), kinds(10)), ([[5]], [[5], [23]], [[5], [23]], [[5]]))
+
+    def test_voices(self):
+        voices = self.game.voice_list()
+        self.assertEqual([(v["id"], v["name"]) for v in voices], [(0, "No voice"), (33, "Mage")])
+        self.assertEqual(self.game.voice(1011, "own"), {"id": 33, "lines": [{"name": "Attack", "ids": [20]}, {"name": "Damage", "ids": [23]}]})
+        self.assertEqual(self.game.voice(10, 33)["lines"][0]["ids"], [20])
+        self.assertEqual((self.game.voice(1011, 0)["lines"], self.game.voice(1011, "x")["lines"]), ([], []))
+        self.save()
+        self.assertEqual(self.row("character", 12000)["voiceID"], self.game.tables["character"][10]["voiceID"])
+        self.save(voice=33)
+        self.assertEqual(self.row("character", 12001)["voiceID"], 33)
+        self.save(voice=0)
+        self.assertEqual(self.row("character", 12002)["voiceID"], 0)
+        for wrong in (34, "33", None, True):
+            with self.assertRaisesRegex(g.CreatorError, "voice"):
+                self.save(voice=wrong)
+        # The chosen voice is also the one in the preview.
+        silent = self.game.heard({**self.spec(1011), "voice": 0}, "503.0")["sounds"]
+        spoken = self.game.heard({**self.spec(10), "voice": 33}, "503.0")["sounds"]
+        self.assertEqual(([s["ids"] for s in silent], [s["ids"] for s in spoken]), ([[5], [8]], [[5], [8], [20]]))
+
+    def test_characters_from_before_voices(self):
+        self.save()
+        path = self.game.mod / "characters.json"
+        path = path if path.exists() else next(p for p in self.game.mod.rglob("*.json") if '"characters"' in p.read_text("utf-8"))
+        data = json.loads(path.read_text("utf-8"))
+        del data["characters"][0]["spec"]["voice"]
+        path.write_text(json.dumps(data), "utf-8")
+        self.assertEqual(self.game.manifest()[12000]["spec"]["voice"], "own")
 
     def test_large_effect_textures(self):
         kind, levels = texture.raw_levels(fake.paint(fake.RED, fake.BLUE), 8)

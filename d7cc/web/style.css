@@ -76,4 +76,6 @@ input[type=range] { padding: 0; }
 .away { position: absolute; left: 0; right: 0; bottom: 0; margin: 0; padding: 10px; text-align: center; font-size: 13px; color: var(--soft); pointer-events: none; }
 .choice:not([hidden]) { display: block; margin: 4px 0; }
 .choice input[type=range] { width: 110px; vertical-align: middle; }
+.fade { position: absolute; inset: 0; pointer-events: none; }
+.choice details { margin: 4px 0 8px; }
 .choice select { width: auto; padding: 4px 8px; }

@@ -21,14 +21,17 @@ class Stop(Exception):
 
 
 class Unknown:
-    def __init__(self, label=""):
-        self.label, self.parts = label, {}
+    def __init__(self, label="", count=None):
+        """count: how many numbered parts it has, if that is known."""
+        self.label, self.parts, self.count = label, {}, count
 
     def part(self, key):
+        if self.count is not None and type(key) is int and not 0 < key <= self.count:
+            return None
         if key not in self.parts:
             if len(self.parts) > 1000:
                 raise Stop
-            self.parts[key] = Unknown("%s.%s" % (self.label, key) if self.label and type(key) is str else "")
+            self.parts[key] = Unknown("%s.%s" % (self.label, key) if self.label and type(key) in (str, int) else "")
         return self.parts[key]
 
 
@@ -108,7 +111,7 @@ def less(a, b, same):
 
 
 def size(value):
-    return len(value) if isinstance(value, (Table, str)) else 1
+    return len(value) if isinstance(value, (Table, str)) else 1 if getattr(value, "count", None) is None else value.count
 
 
 class Machine:
@@ -850,8 +853,14 @@ def compiled(code, ups, machine):
     return run
 
 
-def follow(data, host):
-    """Follow the function "main" of a script. False if the script cannot be read at all."""
+def follow(data, host, targets=1):
+    """Follow the function "main" of a script. False if the script cannot be read at all.
+
+    targets: how many enemies are hit.
+    """
+    arg = Unknown("arg")
+    for name in ("target", "baseTarget"):
+        arg.parts[name] = Unknown("arg." + name, targets)
     machine = Machine(host)
     try:
         if data.startswith(b"\x1bLua"):
@@ -877,7 +886,7 @@ def follow(data, host):
         main = made.values.get("main") if isinstance(made, Table) else machine.globals.get("main")
         if not callable(main):
             return False
-        machine.call(main, [Unknown("arg"), Unknown()])
+        machine.call(main, [arg, Unknown()])
     except (Stop, Break, AssetError, RecursionError, *DAMAGE):
         pass
     return True

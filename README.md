@@ -2,15 +2,15 @@
 
 Makes new recruitable characters for **Disgaea 7 Complete** with the Overlord mod (PC).
 
-A new character starts as a copy of one that is already in the game and keeps that character's
-voice. You choose:
+A new character starts as a copy of one that is already in the game. You choose:
 
 - name, title and description
 - the look, with a live 3D preview: any color of the skin, hair, face and outfit, and the size
 - animations in the preview: idle, walk, attacks and more, with a timeline
-- the scenes of your character's special skills, with their effects, props, ground, sky, sounds and
-  voices, seen through the camera of the game or your own
+- the scenes of your character's special skills, with their effects, props, ground, sky, sounds,
+  voices, enemies, fades and shakes, seen through the camera of the game or your own
 - body, hair and face from any other character (experimental)
+- the voice, from any other character or none, with lines to try
 - your own portrait and cut-in, from a picture file or straight from the 3D view, in any pose
 - base stats, aptitudes, masteries, resistances, movement, counter, critical
 - main evility, learned evilities and skills, with the level each is learned at
@@ -27,13 +27,15 @@ voice. You choose:
 - Swapped hair moves stiffly with the head. Expressions that the new face does not have do nothing.
 - Animations play without weapons, effects, camera moves and any physics the game adds. A move that looks
   right here still has to be checked in the game.
-- Skill scenes are close to the game, not the same: enemies, damage, screen effects, the light and
-  fog of the map and small camera corrections are missing. Cliffs show one texture from top to bottom, and
+- Skill scenes are close to the game, not the same: damage numbers, blur and color filters, and
+  the light and fog of the map are missing, and so are a few shakes. Cliffs show one texture from top to bottom, and
   some simple shapes on maps are left out. The page says what it could not find or show. Effects need a
   browser that can show the game's textures; Chrome, Edge and Firefox on a PC can.
-- Sounds come from the skill's script. You hear the character's own voice lines, not those of enemies.
-  When the game picks a line at random, so does the preview. Echo and other sound effects are missing.
-- Pictures taken from the 3D view never include effects, ground or sky, so that their background stays clear.
+- Sounds come from the skill's script. When the game picks a line at random, so does the preview. Echo and other sound effects are missing.
+- Pictures taken from the 3D view never include effects, ground, sky, enemies or fades, so that their background stays clear.
+- The enemies in a scene are all the same character, which you can choose. They stand until the scene hits them.
+- A new voice is used wherever the game picks a line for the character. Lines that belong to a skill, such as
+  those of story characters, stay as they are.
 - Copies of a character inside a scene keep the original look.
 - Skills that play on the map, like most magic, have no scene of their own.
 - A scene made for another character only moves the joints that both have.
@@ -84,7 +86,7 @@ Python standard library only.
 - `d7cc/motion.py` reads the animations and finds the scenes of skills
 - `d7cc/effects.py` reads the effects and props of skill scenes
 - `d7cc/script.py` follows the Lua scripts of skills, as text or compiled, without running anything else
-- `d7cc/stage.py` notes what a script plays and shows, and when
+- `d7cc/stage.py` notes what a script plays, shows and does to the camera, and when
 - `d7cc/scenery.py` reads battle maps and skies, `d7cc/sound.py` reads sounds
 - `d7cc/looks.py` splits models into parts, finds their colors and combines them
 - `d7cc/server.py` and `d7cc/web/` are the local page

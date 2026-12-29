@@ -386,27 +386,191 @@ class Scenery {
 
   free() { this.models.forEach(m => m.free()); }
 
-  // How a thing is in a frame. Changes can take some frames.
-  state(steps, frame) {
-    const now = {};
-    for (const [start, name, value, fade] of steps) {
-      if (start > frame) continue;
-      const part = fade > 0 && now[name] ? Math.min(1, (frame - start) / fade) : 1;
-      now[name] = part < 1 ? value.map((v, k) => now[name][k] + (v - now[name][k]) * part) : value;
-    }
-    return now;
-  }
-
   lists(frame, eye) {
     const out = [];
     for (const { steps, pieces } of this.things) {
-      const { place, turn, size, shown } = this.state(steps, frame);
+      const { place, turn, size, shown } = stateAt(steps, frame);
       if (!shown) continue;
       const whole = compose(size, angles(turn), place);
       for (const [model, spots] of pieces) for (const spot of spots)
         out.push(model.list(frame % model.frames, eye, spot ? multiply(whole, spot.at) : whole, spot ? spot.tint : undefined));
     }
     return out;
+  }
+}
+
+// How something is in a frame. steps: [frame, name, value, frames that the change takes].
+function stateAt(steps, frame) {
+  const now = {};
+  for (const [start, name, value, fade] of steps) {
+    if (start > frame) continue;
+    const part = fade > 0 && now[name] ? Math.min(1, (frame - start) / fade) : 1;
+    now[name] = part < 1 ? value.map((v, k) => now[name][k] + (v - now[name][k]) * part) : value;
+  }
+  return now;
+}
+
+// A character model: its shape, face, textures and joints.
+class Figure {
+  constructor(gl, program) {
+    this.gl = gl;
+    this.at = program.at;
+    this.array = gl.createVertexArray();
+    this.buffers = Array.from({ length: 6 }, () => gl.createBuffer());
+    this.pose = jointTexture(gl);
+    this.textures = [];
+    this.matrices = null;
+  }
+
+  free() {
+    const gl = this.gl;
+    this.textures.forEach(t => gl.deleteTexture(t));
+    this.buffers.forEach(b => gl.deleteBuffer(b));
+    gl.deleteTexture(this.pose);
+    gl.deleteVertexArray(this.array);
+  }
+
+  setModel(model) {
+    const gl = this.gl;
+    gl.bindVertexArray(this.array);
+    const spots = new Float32Array(fromBase64(model.positions).buffer);
+    const upload = (n, kind, data) => { gl.bindBuffer(kind, this.buffers[n]); gl.bufferData(kind, data, gl.STATIC_DRAW); };
+    const attribute = (n, size, kind) => { gl.enableVertexAttribArray(n); gl.vertexAttribPointer(n, size, kind, false, 0, 0); };
+    upload(0, gl.ARRAY_BUFFER, spots); attribute(0, 3, gl.FLOAT);
+    upload(1, gl.ARRAY_BUFFER, fromBase64(model.normals)); attribute(1, 3, gl.FLOAT);
+    upload(2, gl.ARRAY_BUFFER, fromBase64(model.uvs)); attribute(2, 2, gl.HALF_FLOAT);
+    upload(3, gl.ELEMENT_ARRAY_BUFFER, fromBase64(model.indices));
+    upload(4, gl.ARRAY_BUFFER, fromBase64(model.weights)); attribute(3, 4, gl.HALF_FLOAT);
+    upload(5, gl.ARRAY_BUFFER, fromBase64(model.bones));
+    gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, 0, 0);
+    gl.bindVertexArray(null);
+    this.spots = spots;
+    this.shapes = model.shapes.map(s => ({ spots: new Uint32Array(fromBase64(s.spots).buffer), moves: floats(s.moves) }));
+    this.skeleton = new Skeleton(model.skeleton);
+    this.matrices = null;
+    this.shaped = "[]";
+    this.textures.forEach(t => gl.deleteTexture(t));
+    this.textures = model.textures.map(() => gl.createTexture());
+    this.model = model;
+    model.textures.forEach(t => { t.bytes = fromBase64(t.data); t.labels = fromBase64(t.labels); delete t.data; });
+    model.tables = Object.fromEntries(Object.entries(model.groups).map(([part, text]) => [part, fromBase64(text)]));
+    this.painted = model.textures.map(() => null);
+  }
+
+  // The pose and the face of a frame. place: where the whole model is, as a matrix.
+  showFrame(frame, place = null) {
+    const gl = this.gl, skeleton = this.skeleton;
+    const faces = skeleton.strengths(frame).filter(([, strength]) => strength), state = JSON.stringify(faces);
+    if (state !== this.shaped) {
+      this.shaped = state;
+      const spots = this.spots.slice();
+      for (const [n, strength] of faces) {
+        const shape = this.shapes[n];
+        shape.spots.forEach((v, i) => { for (let k = 0; k < 3; k++) spots[v * 3 + k] += shape.moves[i * 3 + k] * strength; });
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[0]);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, spots);
+    }
+    this.matrices = skeleton.count && (skeleton.move || place)
+      ? skeleton.pose(frame, place ? skeleton.worlds(frame).map(m => multiply(place, m)) : undefined) : null;
+    if (this.matrices) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.pose);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 4, skeleton.count, 0, gl.RGBA, gl.FLOAT, this.matrices);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+  }
+
+  // colors: part -> { old color: new color }
+  setColors(colors) {
+    const gl = this.gl, model = this.model;
+    const swaps = PART_NAMES.map(part => {
+      const own = model.swatches.filter(s => s.part === part), table = model.tables[part], changes = colors[part] || {};
+      const targets = own.map(s => changes[s.color] ? [parseHex(s.color), parseHex(changes[s.color])] : null);
+      if (!table || !targets.some(Boolean)) return null;
+      const known = new Map();
+      return color => {
+        let made = known.get(color);
+        if (made === undefined) {
+          const target = targets[table[color]];
+          made = target ? to565(shiftColor(from565(color), ...target)) : color;
+          known.set(color, made);
+        }
+        return made;
+      };
+    });
+    model.textures.forEach((texture, n) => {
+      const state = JSON.stringify(texture.parts.map(p => colors[PART_NAMES[p]] || {}));
+      if (this.painted[n] === state) return;
+      this.painted[n] = state;
+      const pixels = decodeTexture(texture, swaps.map((s, p) => texture.parts.includes(p) ? s : null));
+      gl.bindTexture(gl.TEXTURE_2D, this.textures[n]);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, texture.width, texture.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    });
+  }
+
+  // The outline has a width, or is left out.
+  draw(width) {
+    const gl = this.gl, at = this.at;
+    gl.bindVertexArray(this.array);
+    if (this.matrices) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.pose); gl.activeTexture(gl.TEXTURE0); }
+    gl.uniform1i(at.posed, this.matrices ? 1 : 0);
+    for (const outline of [true, false]) {
+      gl.cullFace(outline ? gl.FRONT : gl.BACK);
+      gl.uniform1f(at.line, outline ? 1 : 0);
+      gl.uniform1f(at.grow, outline ? width : 0);
+      for (const part of this.model.draws) {
+        if (part.texture < 0) continue;
+        gl.bindTexture(gl.TEXTURE_2D, this.textures[part.texture]);
+        gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, part.start * 4);
+      }
+    }
+    gl.bindVertexArray(null);
+  }
+}
+
+// The enemies of a skill scene. They all look the same, and stand until the scene says that they are hit.
+class Enemies {
+  constructor(gl, program, places, { model, stand, damage, scale }) {
+    this.skeleton = new Skeleton(places.skeleton);
+    this.skeleton.setMove(places.move);
+    this.frames = places.move.frames;
+    this.switches = places.switches;
+    this.scale = scale;
+    this.moves = { stand, damage: damage || stand };
+    this.figure = new Figure(gl, program);
+    this.figure.setModel(structuredClone(model));
+    this.figure.setColors({});
+    this.targets = places.targets.map(([place, sign], n) => {
+      // The frame in which the current move started, for every frame. Hit ones are negative.
+      const keys = sign < 0 ? null : this.skeleton.tracks[sign][2], since = new Int32Array(this.frames);
+      const hit = frame => Boolean(keys && keys[(keys.length > 3 ? frame * 3 : 0) + 1]);
+      for (let frame = 0, start = 0; frame < this.frames; frame++) {
+        if (frame && hit(frame) !== hit(frame - 1)) start = frame;
+        since[frame] = hit(frame) ? -start - 1 : start;
+      }
+      return { place, since, steps: places.steps[n] };
+    });
+  }
+
+  free() { this.figure.free(); }
+
+  draw(frame, rate, width) {
+    const worlds = this.skeleton.worlds(frame), shown = this.skeleton.shown(frame, this.switches);
+    for (const { place, since, steps } of this.targets) {
+      const { offset = [0, 0, 0], shown: on = true } = stateAt(steps, frame), start = since[frame];
+      const at = worlds[place].slice();
+      // Scenes make things tiny to hide them.
+      if (!shown[place] || !on || Math.hypot(at[0], at[1], at[2]) < .001) continue;
+      offset.forEach((v, k) => { at[12 + k] += v; });
+      const move = start < 0 ? this.moves.damage : this.moves.stand;
+      if (this.figure.skeleton.move !== move) this.figure.skeleton.setMove(move);
+      const gone = (frame - (start < 0 ? -start - 1 : start)) / rate;
+      this.figure.showFrame(move ? Math.floor(gone * move.rate) % move.frames : 0, multiply(at, compose([1, 1, 1].map(() => this.scale), [0, 0, 0, 1], [0, 0, 0])));
+      this.figure.draw(width);
+    }
   }
 }
 
@@ -420,15 +584,13 @@ class Viewer {
     if (!gl) throw new Error("This browser cannot show 3D models (WebGL 2 is off).");
     Object.assign(this, makeProgram(gl, VERTEX_SHADER, PIXEL_SHADER, ["position", "normal", "uv", "weights", "bones"]));
     gl.useProgram(this.program);
-    this.effects = null; this.scenery = null; this.alone = false;
-    this.buffers = Array.from({ length: 6 }, () => gl.createBuffer());
-    this.pose = jointTexture(gl);
+    this.effects = this.scenery = this.enemies = this.screen = null; this.alone = false;
+    this.figure = new Figure(gl, this);
     gl.uniform1i(this.at.joints, 1);
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
     this.model = null;
-    this.camera = null; this.sceneCamera = true; this.along = [0, 0, 0]; this.frame = 0;
-    this.textures = [];
+    this.camera = null; this.sceneCamera = true; this.along = [0, 0, 0]; this.frame = 0; this.rate = 60;
     this.turn = 0.35; this.tilt = 0.05; this.zoom = 1; this.center = [0, 0, 0]; this.reach = 1;
     this.listen();
     new ResizeObserver(() => this.draw()).observe(canvas);
@@ -478,41 +640,25 @@ class Viewer {
   }
 
   setModel(model, keepView) {
-    const gl = this.gl;
-    const spots = new Float32Array(fromBase64(model.positions).buffer);
-    const upload = (n, kind, data) => { gl.bindBuffer(kind, this.buffers[n]); gl.bufferData(kind, data, gl.STATIC_DRAW); };
-    const attribute = (n, size, kind) => { gl.enableVertexAttribArray(n); gl.vertexAttribPointer(n, size, kind, false, 0, 0); };
-    upload(0, gl.ARRAY_BUFFER, spots); attribute(0, 3, gl.FLOAT);
-    upload(1, gl.ARRAY_BUFFER, fromBase64(model.normals)); attribute(1, 3, gl.FLOAT);
-    upload(2, gl.ARRAY_BUFFER, fromBase64(model.uvs)); attribute(2, 2, gl.HALF_FLOAT);
-    upload(3, gl.ELEMENT_ARRAY_BUFFER, fromBase64(model.indices));
-    upload(4, gl.ARRAY_BUFFER, fromBase64(model.weights)); attribute(3, 4, gl.HALF_FLOAT);
-    upload(5, gl.ARRAY_BUFFER, fromBase64(model.bones));
-    gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, 0, 0);
-    this.spots = spots;
-    this.shapes = model.shapes.map(s => ({ spots: new Uint32Array(fromBase64(s.spots).buffer), moves: floats(s.moves) }));
-    this.skeleton = new Skeleton(model.skeleton);
-    this.matrices = null;
+    this.figure.setModel(model);
+    const { spots } = this.figure;
     this.camera = null; this.along = [0, 0, 0]; this.alone = false;
     this.setEffects(null);
     this.setScenery(null);
-    this.shaped = "[]";
+    this.setEnemies(null);
+    this.setScreen(null);
     const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
     for (let i = 0; i < spots.length; i++) { const k = i % 3; low[k] = Math.min(low[k], spots[i]); high[k] = Math.max(high[k], spots[i]); }
     this.box = { low, high };
     this.head = model.head;
-    this.textures.forEach(t => gl.deleteTexture(t));
-    this.textures = model.textures.map(() => gl.createTexture());
     this.model = model;
-    model.textures.forEach(t => { t.bytes = fromBase64(t.data); t.labels = fromBase64(t.labels); delete t.data; });
-    model.tables = Object.fromEntries(Object.entries(model.groups).map(([part, text]) => [part, fromBase64(text)]));
-    this.painted = model.textures.map(() => null);
     if (!keepView) this.look("body");
   }
 
   // A move from the server, or null for the resting pose.
   setMove(move) {
-    this.skeleton.setMove(move);
+    this.figure.skeleton.setMove(move);
+    this.rate = move ? move.rate : 60;
     this.alone = Boolean(move && move.alone);
     const camera = move && move.camera;
     this.camera = camera ? { turns: floats(camera.turns), places: floats(camera.places), heights: floats(camera.heights) } : null;
@@ -533,63 +679,42 @@ class Viewer {
     if (data && data.things.length) this.scenery = new Scenery(this.gl, data, this.paint());
   }
 
+  // The places from the server with a model, or null.
+  setEnemies(places, enemy) {
+    if (this.enemies) this.enemies.free();
+    this.enemies = null;
+    if (places && places.targets.length) this.enemies = new Enemies(this.gl, this, places, enemy);
+  }
+
+  // Fades and changes of the camera, or null.
+  setScreen(data) { this.screen = data; }
+
+  // The color over the picture: red, green, blue and how solid it is.
+  get fade() { return this.screen ? stateAt(this.screen.fades, this.frame).color || [0, 0, 0, 0] : [0, 0, 0, 0]; }
+
+  // How far a shake moves the camera.
+  shake(frame) {
+    const now = this.screen.shakes.filter(s => s[0] <= frame).pop();
+    if (!now || !now[2].length) return [0, 0, 0];
+    const [start, again, keys] = now, long = Math.max(...keys.map(k => k[0] + k[3]));
+    const at = again && long ? (frame - start) % long : frame - start;
+    return stateAt([[0, "offset", [0, 0, 0], 0], ...keys], at).offset;
+  }
+
   paint() { return this.painter = this.painter || makeProgram(this.gl, EFFECT_VERTEX, EFFECT_PIXEL, ["position", "normal", "uv", "weights", "bones", "tint"]); }
 
   showFrame(frame) {
-    const gl = this.gl, skeleton = this.skeleton;
-    const faces = skeleton.strengths(frame).filter(([, strength]) => strength), state = JSON.stringify(faces);
-    if (state !== this.shaped) {
-      this.shaped = state;
-      const spots = this.spots.slice();
-      for (const [n, strength] of faces) {
-        const shape = this.shapes[n];
-        shape.spots.forEach((v, i) => { for (let k = 0; k < 3; k++) spots[v * 3 + k] += shape.moves[i * 3 + k] * strength; });
-      }
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[0]);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, spots);
-    }
-    this.matrices = skeleton.move && skeleton.count ? skeleton.pose(frame) : null;
+    const { skeleton } = this.figure;
+    this.figure.showFrame(frame);
     this.frame = frame;
     // Skill scenes go far away from the start, so the view goes along.
     this.along = skeleton.move && skeleton.move.scene ? skeleton.moved(frame) : [0, 0, 0];
-    if (this.matrices) {
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this.pose);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 4, skeleton.count, 0, gl.RGBA, gl.FLOAT, this.matrices);
-      gl.activeTexture(gl.TEXTURE0);
-    }
     this.draw();
   }
 
-  // colors: part -> { old color: new color }
   setColors(colors) {
-    const gl = this.gl, model = this.model;
-    if (!model) return;
-    const swaps = PART_NAMES.map(part => {
-      const own = model.swatches.filter(s => s.part === part), table = model.tables[part], changes = colors[part] || {};
-      const targets = own.map(s => changes[s.color] ? [parseHex(s.color), parseHex(changes[s.color])] : null);
-      if (!table || !targets.some(Boolean)) return null;
-      const known = new Map();
-      return color => {
-        let made = known.get(color);
-        if (made === undefined) {
-          const target = targets[table[color]];
-          made = target ? to565(shiftColor(from565(color), ...target)) : color;
-          known.set(color, made);
-        }
-        return made;
-      };
-    });
-    model.textures.forEach((texture, n) => {
-      const state = JSON.stringify(texture.parts.map(p => colors[PART_NAMES[p]] || {}));
-      if (this.painted[n] === state) return;
-      this.painted[n] = state;
-      const pixels = decodeTexture(texture, swaps.map((s, p) => texture.parts.includes(p) ? s : null));
-      gl.bindTexture(gl.TEXTURE_2D, this.textures[n]);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, texture.width, texture.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-      gl.generateMipmap(gl.TEXTURE_2D);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    });
+    if (!this.model) return;
+    this.figure.setColors(colors);
     this.draw();
   }
 
@@ -600,7 +725,7 @@ class Viewer {
     this.center = [(low[0] + high[0]) / 2, (low[1] + high[1]) / 2, 0];
     if (kind === "face" && this.head) {
       const up = [this.head[0], this.head[1] + (high[1] - this.head[1]) * .3, this.head[2]];
-      const m = this.matrices && this.matrices.subarray(this.skeleton.head * 16);
+      const { matrices, skeleton } = this.figure, m = matrices && matrices.subarray(skeleton.head * 16);
       this.center = m ? [0, 1, 2].map(k => m[k] * up[0] + m[k + 4] * up[1] + m[k + 8] * up[2] + m[k + 12] - this.along[k]) : up;
       this.zoom = this.reach / (Math.max(high[1] - this.head[1], tall * .12) * .75);
     }
@@ -616,14 +741,14 @@ class Viewer {
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     gl.viewport(0, 0, w, h);
     const effects = !width && this.effects && this.frame < this.effects.frames ? this.effects : null;
-    const scenery = !width && this.scenery;
+    const scenery = !width && this.scenery, enemies = !width && this.enemies && this.frame < this.enemies.frames ? this.enemies : null;
     // Light can only be added to something dark.
-    gl.clearColor(...(effects || scenery ? [.11, .11, .15, 1] : [0, 0, 0, 0]));
+    gl.clearColor(...(effects || scenery || enemies ? [.11, .11, .15, 1] : [0, 0, 0, 0]));
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!this.model) return;
     let lens = 4, half = this.reach / this.zoom, rotate, view;
     const away = half * lens;
-    let near = away * .02 + .001, far = away + (scenery ? 1000 : this.reach * 8);
+    let near = away * .02 + .001, far = away + (scenery || enemies ? 1000 : this.reach * 8);
     const cy = Math.cos(this.turn), sy = Math.sin(this.turn), cx = Math.cos(this.tilt), sx = Math.sin(this.tilt);
     // Turn around the up axis, tilt, then step back.
     rotate = [cy, sx * sy, -cx * sy, 0, 0, cx, sx, 0, sy, -sx * cy, cx * cy, 0, 0, 0, 0, 1];
@@ -631,17 +756,26 @@ class Viewer {
     view = multiply([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -away, 1], multiply(rotate, move));
     if (this.camera && this.sceneCamera) {
       const { turns, places, heights } = this.camera, at = (keys, size) => keys.length > size ? this.frame * size : 0;
-      const p = places.subarray(at(places, 3)), s = at(turns, 3);
+      let p = [...places.subarray(at(places, 3)).subarray(0, 3)];
+      const s = at(turns, 3);
       const [x, y, z, r] = angles(turns.subarray(s, s + 3));
       // The camera looks along its own -z. Its axes become the rows of the view.
-      const axes = [[1 - 2 * (y * y + z * z), 2 * (x * y + z * r), 2 * (x * z - y * r)],
+      let axes = [[1 - 2 * (y * y + z * z), 2 * (x * y + z * r), 2 * (x * z - y * r)],
         [2 * (x * y - z * r), 1 - 2 * (x * x + z * z), 2 * (y * z + x * r)],
         [2 * (x * z + y * r), 2 * (y * z - x * r), 1 - 2 * (x * x + y * y)]];
+      let height = heights[at(heights, 1)];
+      if (this.screen) {
+        const { place = [0, 0, 0], turn = [0, 0, 0], angle = [0], zoom = [0] } = stateAt(this.screen.camera, this.frame), shake = this.shake(this.frame);
+        const m = compose([1, 1, 1], angles(turn.map(v => v * Math.PI / 180)), [0, 0, 0]);
+        axes = axes.map(a => [0, 1, 2].map(k => m[k] * a[0] + m[k + 4] * a[1] + m[k + 8] * a[2]));
+        p = p.map((v, k) => v + place[k] + shake[k] - axes[2][k] * zoom[0]);
+        height = Math.max(1, Math.min(179, height + angle[0]));
+      }
       const back = axes.map(a => -(a[0] * p[0] + a[1] * p[1] + a[2] * p[2]));
       rotate = [axes[0][0], axes[1][0], axes[2][0], 0, axes[0][1], axes[1][1], axes[2][1], 0, axes[0][2], axes[1][2], axes[2][2], 0, 0, 0, 0, 1];
       view = [...rotate.slice(0, 12), ...back, 1];
-      lens = 1 / Math.tan(heights[at(heights, 1)] * Math.PI / 360);
-      const home = this.skeleton.home, body = [0, 1, 2].map(i => (home ? home[12 + i] : 0) + this.along[i] - p[i]);
+      lens = 1 / Math.tan(height * Math.PI / 360);
+      const { home } = this.figure.skeleton, body = [0, 1, 2].map(i => (home ? home[12 + i] : 0) + this.along[i] - p[i]);
       half = Math.hypot(...body) / lens;
       near = .05; far = 1000;
     }
@@ -649,37 +783,30 @@ class Viewer {
     const whole = multiply(lensing, view);
     this.inShot = this.camera && this.sceneCamera && !this.alone ? this.sees(whole) : true;
     gl.useProgram(this.program);
-    if (this.matrices) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.pose); gl.activeTexture(gl.TEXTURE0); }
     gl.uniformMatrix4fv(this.at.camera, false, whole);
-    gl.uniform1i(this.at.posed, this.matrices ? 1 : 0);
     // The light stays at the viewer's upper left.
     const light = [-.4, .5, .77];
     const sun = [0, 1, 2].map(i => rotate[i * 4] * light[0] + rotate[i * 4 + 1] * light[1] + rotate[i * 4 + 2] * light[2]);
     gl.uniform3f(this.at.light, ...sun);
-    for (const outline of this.alone ? [] : [true, false]) {
-      gl.cullFace(outline ? gl.FRONT : gl.BACK);
-      gl.uniform1f(this.at.line, outline ? 1 : 0);
-      gl.uniform1f(this.at.grow, outline ? Math.min(half, this.reach * .5) * .006 : 0);
-      for (const part of this.model.draws) {
-        if (part.texture < 0) continue;
-        gl.bindTexture(gl.TEXTURE_2D, this.textures[part.texture]);
-        gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, part.start * 4);
-      }
-    }
+    const line = Math.min(half, this.reach * .5) * .006;
+    if (!this.alone) this.figure.draw(line);
+    if (enemies) enemies.draw(this.frame, this.rate, line);
+    gl.cullFace(gl.BACK);
     if (effects || scenery) {
       const eye = [0, 1, 2].map(k => -(view[k * 4] * view[12] + view[k * 4 + 1] * view[13] + view[k * 4 + 2] * view[14]));
       const lists = scenery ? scenery.lists(this.frame, eye) : [];
       if (effects) lists.push(effects.list(this.frame, eye));
       for (const see of [false, true]) for (const list of lists)
-        if ((see ? list.clear : list.solid).length) list.model.draw(list, see, whole, sun, Math.min(half, this.reach * .5) * .006);
+        if ((see ? list.clear : list.solid).length) list.model.draw(list, see, whole, sun, line);
       gl.cullFace(gl.BACK);
     }
   }
 
   // Whether any joint of the character is inside the picture.
   sees(m) {
-    return this.skeleton.worlds(this.frame).some((w, n) => {
-      if (this.skeleton.joints[n] < 0) return false;
+    const { skeleton } = this.figure;
+    return skeleton.worlds(this.frame).some((w, n) => {
+      if (skeleton.joints[n] < 0) return false;
       const [x, y, depth] = [0, 1, 3].map(k => m[k] * w[12] + m[k + 4] * w[13] + m[k + 8] * w[14] + m[k + 12]);
       return depth > .05 && Math.abs(x) < depth && Math.abs(y) < depth;
     });

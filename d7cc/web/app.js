@@ -3,7 +3,7 @@ const token = document.querySelector("meta[name=d7cc-token]").content;
 const view = document.getElementById("view");
 const messageBox = document.getElementById("message");
 let data = null, state = null, dirty = false, messageTimer, viewer = null;
-let soundVolume = .6, voiceLanguage = "jp";  // kept while the page is open
+let soundVolume = .6, voiceLanguage = "jp", enemyId = null, manyEnemies = true;  // kept while the page is open
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -129,7 +129,7 @@ function chooseBase() {
   all.onchange = box.refresh;
   show(el("div", { className: "row" }, el("h2", { className: "grow" }, "Choose a starting character"),
       el("button", { className: "quiet", onclick: homeView }, "Cancel")),
-    el("section", {}, el("p", {}, "Your character starts as a copy of this one and keeps the voice. You can change the body, hair, face, colors, pictures, stats and skills."), box.node));
+    el("section", {}, el("p", {}, "Your character starts as a copy of this one. You can change the body, hair, face, colors, voice, pictures, stats and skills."), box.node));
   box.input.focus();
 }
 
@@ -197,6 +197,8 @@ function lookSection(spec, colors, touch) {
     bar.value = Math.floor(time);
     away.hidden = !move || Boolean(viewer.effects) || (viewer.inShot && !viewer.alone);
     away.textContent = viewer.alone ? "This scene only has effects. The character is not in it." : "The character is not in this shot.";
+    const [red, green, blue, solid] = viewer.fade;
+    fade.style.backgroundColor = `rgba(${red * 255}, ${green * 255}, ${blue * 255}, ${solid})`;
     count.textContent = move ? `${Math.floor(time) + 1} / ${move.frames}` : "";
   };
   const tick = now => {
@@ -247,10 +249,11 @@ function lookSection(spec, colors, touch) {
     play(run);
   };
   // Effects, the background and sounds come after the move, and only when they are wanted.
-  // use(data or null) shows them and gives a note, or nothing.
-  const extra = (title, path, busy, use, more = []) => {
-    let known = null;
+  // use(data or null) shows them and gives a note, or nothing. ask() gives more to send, changed() follows the box.
+  const extra = (title, path, busy, use, { more = [], ask = () => ({}), changed = () => {} } = {}) => {
+    let known = null, calls = 0;
     const load = async (turn, body) => {
+      const mine = ++calls, late = () => turn !== ticket || mine !== calls || !canvas.isConnected;
       const has = Boolean(move && move.scene);
       line.hidden = !has;
       note.textContent = "";
@@ -258,24 +261,25 @@ function lookSection(spec, colors, touch) {
       if (!has || !box.checked) return;
       note.textContent = busy;
       try {
-        if (!known || known.body !== body) {
-          const data = await api(path, { spec: { base: spec.base, color: spec.color, look }, move: wanted });
-          if (turn !== ticket || !canvas.isConnected) return;
-          known = { body, data };
+        const asked = JSON.stringify([body, spec.voice, ask()]);
+        if (!known || known.asked !== asked) {
+          const data = await api(path, { spec: { base: spec.base, color: spec.color, look, voice: spec.voice }, move: wanted, ...ask() });
+          if (late()) return;
+          known = { asked, data };
         }
         const text = await use(known.data);
-        if (turn === ticket) note.textContent = text || "";
-      } catch (error) { if (turn === ticket) note.textContent = error.message; }
+        if (!late()) note.textContent = text || "";
+      } catch (error) { if (!late()) note.textContent = error.message; }
     };
     const again = async () => {
       const turn = ticket;
       await load(turn, `${bodyId()} ${wanted}`);
       if (turn === ticket && canvas.isConnected) { viewer.draw(); label(); }
     };
-    const box = el("input", { type: "checkbox", checked: true, onchange: again });
+    const box = el("input", { type: "checkbox", checked: true, onchange: () => { again(); changed(); } });
     const note = el("p", { className: "soft effects-note" });
     const line = el("div", { className: "soft choice", hidden: true }, el("label", {}, box, ` ${title}`), ...more, note);
-    return { line, load, again };
+    return { line, load, again, on: () => box.checked };
   };
   const pictures = count => `${count} picture${count > 1 ? "s" : ""}`;
   const effects = extra("Show effects and props (never part of your pictures)", "/api/effects", "Loading the effects...", data => {
@@ -291,6 +295,40 @@ function lookSection(spec, colors, touch) {
     const missing = data.missing.concat(lost ? [pictures(lost)] : []);
     return missing.length ? `Not found in the game files: ${missing.join(", ")}.` : data.things.length ? "" : "This skill has no background of its own.";
   });
+  const enemies = new Map();
+  const enemyModel = id => {
+    if (!enemies.has(id)) {
+      const made = api("/api/enemy", { enemy: id });
+      made.catch(() => enemies.delete(id));
+      enemies.set(id, made);
+      if (enemies.size > 4) enemies.delete(enemies.keys().next().value);
+    }
+    return enemies.get(id);
+  };
+  if (!data.bases.some(b => b.id === enemyId)) enemyId = (data.bases.find(b => b.name === "Prinny" && b.monster) || data.bases.find(b => b.monster) || data.bases[0]).id;
+  data.bases.forEach(b => searchable(b, b.name, b.title, String(b.id)));
+  const enemyName = el("span", {}, nameOf(enemyId));
+  const enemyChanged = () => { foes.again(); audio.again(); };
+  const enemyPicker = picker(() => data.bases.filter(b => b.tier === 0 && b.monster !== null), "Search by name, title or ID",
+    b => [el("strong", {}, b.name), " ", el("span", { className: "soft" }, `${b.title} · ID ${b.id}`)],
+    b => { enemyId = b.id; enemyName.textContent = b.name; enemyBox.open = false; enemyChanged(); });
+  const enemyBox = el("details", {}, el("summary", {}, "Choose the enemy (now ", enemyName, ")"), enemyPicker.node);
+  const enemyCount = el("select", { "aria-label": "Number of enemies", onchange: () => { manyEnemies = enemyCount.value === "all"; enemyChanged(); } },
+    ...[["all", "as many as fit"], ["one", "only one"]].map(([value, title]) => el("option", { value, selected: (value === "all") === manyEnemies }, title)));
+  const foes = extra("Show enemies (never part of your pictures)", "/api/enemies", "Loading the enemies...", async data => {
+    viewer.setEnemies(null);
+    if (!data) return "";
+    if (!data.targets.length) return "This scene has no place for enemies.";
+    const turn = ticket, id = enemyId, model = await enemyModel(id);
+    if (turn !== ticket || id !== enemyId || !foes.on() || !canvas.isConnected) return "";
+    viewer.setEnemies(data, model);
+    viewer.draw();
+    return model.stand ? "" : `${nameOf(id)} has no animations, so it does not move.`;
+  }, { more: [" ", enemyCount, enemyBox], ask: () => ({ enemy: enemyId, many: manyEnemies }), changed: () => audio.again() });
+  const screen = extra("Show fades, shakes and camera moves of the script", "/api/screen", "Loading the screen effects...", data => {
+    viewer.setScreen(data);
+    return data && !data.known ? "The script of this skill could not be followed, so its screen effects are not known." : "";
+  });
   const sounds = new Sounds((kind, id, language) => api(`/api/sound?kind=${kind}&id=${id}&lang=${language}`));
   sounds.setVolume(soundVolume);
   const language = el("select", { "aria-label": "Voices", onchange: () => { voiceLanguage = language.value; audio.again(); } },
@@ -302,9 +340,10 @@ function lookSection(spec, colors, touch) {
     if (!data.known) return "The script of this skill could not be followed, so its sounds are not known.";
     const lost = await sounds.load(data.sounds, voiceLanguage) + data.missing;
     return lost && `${lost} sound${lost > 1 ? "s" : ""} of this skill could not be found or played.`;
-  }, [" ", volume, " ", language]);
-  const extras = [effects, scenery, audio];
+  }, { more: [" ", volume, " ", language], ask: () => ({ enemy: foes.on() ? enemyId : null, many: manyEnemies }) });
+  const extras = [effects, scenery, foes, screen, audio];
   const camera = el("input", { type: "checkbox", checked: true, onchange: () => { drawCamera(); viewer.draw(); label(); } });
+  const fade = el("div", { className: "fade" });
   const away = el("p", { className: "away", hidden: true }, "The character is not in this shot.");
   const cameraLine = el("label", { className: "soft choice", hidden: true }, camera, " Use the skill's camera (untick to look around yourself)");
   const drawCamera = () => {
@@ -313,7 +352,7 @@ function lookSection(spec, colors, touch) {
     viewer.sceneCamera = camera.checked;
     stage.classList.toggle("wide", has && camera.checked);
   };
-  const stage = el("div", { className: "stage-box" }, canvas, away, note);
+  const stage = el("div", { className: "stage-box" }, canvas, fade, away, note);
   const moveNote = el("p", { className: "soft", hidden: true });
   let skills = [], listing = 0;
   // The skills of the character. Called again when they change.
@@ -443,7 +482,44 @@ function lookSection(spec, colors, touch) {
       swatches,
       el("div", { className: "group" }, el("h4", {}, "Parts (experimental)"),
         el("p", { className: "soft" }, "A new body brings its own moves and size, and keeps your head, stats, skills and voice. Swapped hair moves stiffly with the head. Play a few moves to check the fit."), parts))));
-  return { node, load, drawSkills };
+  return { node, load, drawSkills, sounds, drawVoice: () => { if (viewer && model) audio.again(); } };
+}
+
+const voiceText = v => searchable(v, v.name, v.title, String(v.base), ...v.users);
+
+// Whose voice the character has.
+function voiceSection(spec, look, touch) {
+  const now = el("p", {}), tries = el("div", { className: "row" }), list = el("div", {});
+  let voices = [], turn = 0;
+  const own = data.bases.find(b => b.id === spec.base);
+  const draw = async () => {
+    const mine = ++turn, voice = voices.find(v => v.id === spec.voice);
+    now.replaceChildren(el("strong", {}, spec.voice === "own" ? `${own ? own.name : "Starting character"}` : voice ? voice.name : `Voice ${spec.voice}`), " ",
+      el("span", { className: "soft" }, spec.voice === "own" ? "as the starting character" : ""));
+    back.hidden = spec.voice === "own";
+    tries.replaceChildren();
+    try {
+      const { lines } = await api("/api/voice", { base: spec.base, voice: spec.voice });
+      if (mine !== turn) return;
+      tries.replaceChildren(...lines.map(({ name, ids }) => el("button", { type: "button", className: "quiet",
+        onclick: act(() => look.sounds.once("voice", ids, voiceLanguage)) }, `▶ ${name}`)));
+      if (!lines.length) tries.append(el("p", { className: "soft" }, spec.voice === 0 ? "The character stays silent." : "There are no lines to try in the game files."));
+    } catch (error) { if (mine === turn) tries.replaceChildren(el("p", { className: "soft" }, error.message)); }
+  };
+  const use = voice => { spec.voice = voice; touch(); draw(); look.drawVoice(); };
+  const back = el("button", { type: "button", className: "quiet", onclick: () => use("own") }, "Use the original");
+  const box = el("details", {}, el("summary", {}, "Choose another voice"), list);
+  box.ontoggle = act(async () => {
+    if (!box.open || voices.length) return;
+    voices = (await api("/api/voices")).map(voiceText);
+    list.replaceChildren(picker(() => voices, "Search by character", v => [el("strong", {}, v.name), " ",
+      el("span", { className: "soft" }, v.id ? [v.title, `ID ${v.base}`, v.users.length && `also ${v.users.join(", ")}`].filter(Boolean).join(" · ") : "")], v => use(v.id)).node);
+  });
+  if (spec.voice !== "own") api("/api/voices").then(all => { voices = voices.length ? voices : all.map(voiceText); draw(); }, () => {});
+  draw();
+  return el("section", {}, el("h3", {}, "Voice"),
+    el("p", { className: "soft" }, "Used wherever the game picks a line for the character. Skills made for one character can have fixed lines, which stay as they are."),
+    el("div", { className: "row" }, el("div", { className: "grow" }, now), back), tries, box);
 }
 
 // The portrait or cut-in: from the 3D view, a file, or what was saved before.
@@ -556,6 +632,7 @@ function editor(id, spec, colors, baseName) {
       el("div", { className: "two" }, textField("Name", spec, "name", 32), textField("Title", spec, "title", 32)),
       ...[0, 1, 2].map(i => el("div", { style: "margin-bottom:8px" }, textField(`Description line ${i + 1}`, spec.description, i, 60)))),
     look.node,
+    voiceSection(spec, look, touch),
     el("section", {}, el("h3", {}, "Pictures"), el("div", { className: "pictures" }, portrait.node, cutin.node)),
     el("section", {}, el("h3", {}, "Stats"),
       el("div", { className: "group" }, el("h4", {}, "HP and SP"), numberGrid(["baseHP", "baseSP"])),

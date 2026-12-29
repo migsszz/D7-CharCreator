@@ -1,4 +1,5 @@
-"""What a skill script does besides moving the character: sounds and the background, by frame."""
+"""What a skill script does besides moving the character, by frame: sounds, the background,
+the enemies, fades of the screen and changes of the camera."""
 import re
 
 from . import script
@@ -6,7 +7,13 @@ from .script import Name, Table, Unknown
 
 FOREVER = 1 << 30
 MAX_EVENTS = 5000
+MAX_ENEMIES = 32
 SCENE = re.compile(r"_[1-9]$")
+ENEMY = re.compile(r"arg\.(?:target|baseTarget)\.(\d+)$")
+# Red, green, blue and how solid it is
+COLORS = {"BLACK": (0, 0, 0, 1), "WHITE": (1, 1, 1, 1), "GRAY": (.5, .5, .5, 1), "RED": (1, 0, 0, 1), "GREEN": (0, 1, 0, 1),
+          "BLUE": (0, 0, 1, 1), "YELLOW": (1, 1, 0, 1), "CYAN": (0, 1, 1, 1), "MAGENTA": (1, 0, 1, 1),
+          "CLEAR": (1, 1, 1, 0), "CLEAR_WHITE": (1, 1, 1, 0), "CLEAR_BLACK": (0, 0, 0, 0)}
 
 
 class Vector(Unknown):
@@ -26,6 +33,27 @@ class Sound(Unknown):
     pass
 
 
+class Color(Unknown):
+    def __init__(self, values):
+        super().__init__()
+        self.values = values
+
+
+class Slide:
+    """A value that can take some frames to change."""
+
+    def __init__(self, value):
+        self.old = self.new = value
+        self.start = self.frames = 0
+
+    def at(self, frame):
+        part = min(1, (frame - self.start) / self.frames) if self.frames > 0 else 1
+        return [a + (b - a) * part for a, b in zip(self.old, self.new)]
+
+    def change(self, frame, value, frames):
+        self.old, self.new, self.start, self.frames = self.at(frame), value, frame, frames
+
+
 class Thing(Unknown):
     """A map or a model that the script puts into the scene. state: how it is now."""
 
@@ -41,20 +69,30 @@ class Thing(Unknown):
 class Part:
     """The time from one scene model to the next. A skill can have several scenes."""
 
-    def __init__(self, scene, things):
-        self.scene, self.sounds, self.nodes = scene, [], []
-        self.things = {thing: thing.start() for thing in things}
+    def __init__(self, scene, stage=None):
+        self.scene, self.sounds, self.nodes, self.shakes = scene, [], [], []
+        self.things = {thing: thing.start() for thing in stage.now.things} if stage else {}
+        # What was changed before stays that way.
+        self.enemies = {n: [[0, name, value, 0] for name, value in state.items()] for n, state in stage.enemies.items()} if stage else {}
+        self.camera = [[0, name, slide.new, 0] for name, slide in stage.camera.items() if any(slide.new)] if stage else []
+        self.fades = [[0, "color", stage.color, 0]] if stage else []
 
 
 def _number(value, default=0.0, low=-1e5, high=1e5):
     return min(max(value, low), high) if type(value) in (int, float) and value == value else default
 
 
+def _vector(value):
+    return [_number(v) for v in value.values] if isinstance(value, Vector) else [0, 0, 0]
+
+
 class Stage:
-    def __init__(self, scenes):
-        """scenes: {model id or name: model id} of the skill's scenes."""
-        self.scenes, self.frame, self.events = scenes, 0, 0
-        self.parts = [Part(None, ())]
+    def __init__(self, scenes, enemy=None):
+        """scenes: {model id or name: model id} of the skill's scenes, enemy: the name of the enemy's class."""
+        self.scenes, self.frame, self.events, self.enemy = scenes, 0, 0, enemy
+        self.enemies, self.color, self.faded = {}, [0, 0, 0, 0], 0
+        self.camera = {"place": Slide([0, 0, 0]), "turn": Slide([0, 0, 0]), "angle": Slide([0]), "zoom": Slide([0])}
+        self.parts = [Part(None)]
 
     @property
     def now(self):
@@ -82,16 +120,23 @@ class Stage:
         return work(given)
 
     def begin(self, scene):
-        if self.now.scene is None:
-            self.now.scene = scene
-        else:
-            self.parts.append(Part(scene, self.now.things))
-        self.frame = 0
+        fresh = Part(scene, self)
+        if self.now.scene is None:  # also has what the script did before the first scene
+            fresh.things, fresh.sounds, fresh.nodes = self.now.things, self.now.sounds, self.now.nodes
+            self.parts.pop()
+        self.parts.append(fresh)
+        self.frame = self.faded = 0
+        for slide in self.camera.values():
+            slide.change(0, slide.new, 0)
 
     # time
     def do_ModelFrameWait(self, given):
         if type(given[1]) in (int, float) and 0 <= given[1] < 1e6:
             self.frame = max(self.frame, int(given[1]))
+        return Unknown()
+
+    def do_Wait(self, given):
+        self.frame += int(_number(given[0], 0, 0))
         return Unknown()
 
     def do_ModelAnimeEndWait(self, given):
@@ -105,7 +150,91 @@ class Stage:
     def do_FadeMake(self, given):
         return Fade(int(_number(given[0], 0, 0)))
 
-    do_FadeAccelMake = do_FadeMake
+    do_FadeAccelMake = do_FadeEasingMake = do_FadeEasingAccelMake = do_FadeMake
+
+    def do_ColorMake(self, given):
+        """(red, green, blue, how solid), each up to 255"""
+        return Color([_number(v, 255, 0, 255) / 255 for v in given[:4]])
+
+    def do_UnitGetVoiceID(self, given):
+        """Scripts ask this to make room for large enemies."""
+        return Name(self.enemy) if self.enemy and self.foe(given[0]) else Unknown()
+
+    # the screen
+    def do_ScreenFade(self, given):
+        """(layer, color, fade)"""
+        color, frames = given[1], given[2].frames if isinstance(given[2], Fade) else 0
+        if isinstance(color, Name) and color.label.startswith("COLOR_"):
+            color = COLORS.get(color.label[6:])
+        elif type(color) is int:  # alpha, blue, green, red
+            color = [(color >> n & 255) / 255 for n in (0, 8, 16, 24)]
+        else:
+            color = getattr(color, "values", None) if isinstance(color, Color) else None
+        if color:
+            self.color, self.faded = list(color), self.frame + frames
+            self.add(self.now.fades, [self.frame, "color", self.color, frames])
+        return Unknown()
+
+    def do_ScreenFadeWait(self, given):
+        self.frame = max(self.frame, self.faded)
+        return Unknown()
+
+    # the camera of the scene
+    def slide(self, name, value, fade, more=True):
+        slide, frames = self.camera[name], fade.frames if isinstance(fade, Fade) else 0
+        if self.frame < FOREVER:
+            slide.change(self.frame, [a + b for a, b in zip(slide.at(self.frame), value)] if more else value, frames)
+            self.add(self.now.camera, [self.frame, name, slide.new, frames])
+        return Unknown()
+
+    def do_CameraAddLocalPos(self, given):
+        return self.slide("place", _vector(given[1]), given[2])
+
+    def do_CameraAddLocalRot(self, given):
+        return self.slide("turn", _vector(given[1]), given[2])
+
+    def do_CameraAddLocalViewAngle(self, given):
+        return self.slide("angle", [_number(given[1])], given[2])
+
+    def do_CameraAddLocalZoom(self, given):
+        return self.slide("zoom", [_number(given[1])], given[2])
+
+    def do_CameraResetLocalParam(self, given):
+        for name, slide in self.camera.items():
+            if any(slide.at(self.frame)):
+                self.slide(name, [0] * len(slide.new), given[1], False)
+        return Unknown()
+
+    def do_CameraSetVib(self, given):
+        """(camera, again and again, {offset, first frame, fade}...)"""
+        keys = []
+        for row in given[2:]:
+            offset, start, fade = (row.list() + [None] * 3)[:3] if isinstance(row, Table) else (None,) * 3
+            if isinstance(offset, Vector) and len(keys) < 500:
+                keys.append([int(_number(start, 0, 0)), "offset", _vector(offset), fade.frames if isinstance(fade, Fade) else 0])
+        self.add(self.now.shakes, [self.frame, given[1] is True, keys])
+        return Unknown()
+
+    def do_CameraClearVib(self, given):
+        self.add(self.now.shakes, [self.frame, False, []])
+        return Unknown()
+
+    # the enemies
+    def foe(self, thing):
+        """The number of the enemy that a value stands for, or None."""
+        found = ENEMY.match(thing.label) if isinstance(thing, Unknown) else None
+        return int(found.group(1)) if found else None
+
+    def hit(self, number, name, value, fade=None):
+        if number <= MAX_ENEMIES:
+            self.enemies.setdefault(number, {"offset": [0, 0, 0], "shown": True})[name] = value
+            frames = fade.frames if isinstance(fade, Fade) else 0
+            self.add(self.now.enemies.setdefault(number, []), [self.frame, name, value, frames])
+        return Unknown()
+
+    def do_ObjectSetTraceOffset(self, given):
+        number = self.foe(given[0])
+        return self.hit(number, "offset", _vector(given[1]), given[2]) if number and isinstance(given[1], Vector) else Unknown()
 
     # the background
     def make(self, kind, source):
@@ -147,7 +276,10 @@ class Stage:
         return self.move(given, "size")
 
     def do_ObjectSetVisible(self, given):
-        return self.change(given[0], "shown", given[1]) if type(given[1]) is bool else Unknown()
+        if type(given[1]) is not bool:
+            return Unknown()
+        number = self.foe(given[0])
+        return self.hit(number, "shown", given[1]) if number else self.change(given[0], "shown", given[1])
 
     def do_ObjectDelete(self, given):
         return self.change(given[0], "shown", False)
@@ -182,7 +314,8 @@ class Stage:
     # sound
     def play(self, kind, ids, volume, pitch=1):
         sound = Sound()
-        ids = [i for i in ids if type(i) is int and 0 <= i < 1 << 31][:40] if kind != "type" else ids
+        if kind in ("se", "voice"):
+            ids = [i for i in ids if type(i) is int and 0 <= i < 1 << 31][:40]
         if ids:
             sound.event = {"frame": self.frame, "kind": kind, "ids": ids, "volume": _number(volume, 1, 0, 10),
                            "pitch": _number(pitch, 1, .1, 8), "later": []}
@@ -199,9 +332,10 @@ class Stage:
         return self.play("voice", given[0].list() if isinstance(given[0], Table) else [], given[1])
 
     def do_VoicePlayRandom(self, given):
-        """(who, kind of line, volume). Only the character itself is in the preview."""
-        own = isinstance(given[0], Unknown) and given[0].label in ("arg.actor", "arg.baseActor")
-        return self.play("type", [given[1].label] if own and isinstance(given[1], Name) else [], given[2])
+        """(who, kind of line, volume)"""
+        kind = "type" if isinstance(given[0], Unknown) and given[0].label in ("arg.actor", "arg.baseActor") else \
+            "enemy" if self.foe(given[0]) else None
+        return self.play(kind, [given[1].label] if kind and isinstance(given[1], Name) else [], given[2])
 
     def fade(self, given, volume, fade):
         event = getattr(given[0], "event", None) if isinstance(given[0], Sound) else None
@@ -216,17 +350,18 @@ class Stage:
         return self.fade(given, 0, given[1])
 
 
-def read(data, scenes, wanted, position):
+def read(data, scenes, wanted, position, targets=1, enemy=None):
     """The part of a script that belongs to one scene, or None.
 
     scenes: the model rows of all scenes, wanted: the row of the one to show,
-    position: which of the skill's scenes that is.
+    position: which of the skill's scenes that is, targets: how many enemies there are,
+    enemy: the name of their class.
     """
     known = {}
     for row in scenes:
         known[row["enumName"]] = known[row["id"]] = row["enumName"]
-    stage = Stage(known)
-    if not script.follow(data, stage.host):
+    stage = Stage(known, enemy)
+    if not script.follow(data, stage.host, targets):
         return None
     same = [part for part in stage.parts if part.scene == wanted["enumName"]]
     if not same:  # the variant for another type of body

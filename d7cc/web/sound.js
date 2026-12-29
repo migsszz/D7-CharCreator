@@ -110,6 +110,13 @@ class Sounds {
     return ready.filter(e => !e.buffers.length).length;
   }
 
+  // Plays one of some lines now, on its own.
+  async once(kind, ids, language) {
+    const id = ids[Math.floor(Math.random() * ids.length)], sound = await this.get(kind, id, language);
+    this.stop();
+    this.start({ frame: 0, kind, volume: 1, pitch: 1, later: [], buffers: [sound] }, 60);
+  }
+
   clear() { this.stop(); this.events = []; this.turn++; }
 
   // Starts what begins after frame "from" and not after frame "to".

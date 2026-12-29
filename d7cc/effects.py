@@ -23,6 +23,7 @@ CHANGES = {"p_transparency": "clear", "p_uvOffset-0": "offset0", "p_uvOffset-1":
 # Stand-ins for the ground and the sky of the battle map. The game hides or repaints them.
 STAND_IN = re.compile(r"_000000_default_", re.I)
 MAX_TEXTURE = 512
+TARGET = re.compile(r"(?<=\|Target\d\d)\|ActTarget$")
 STILL = {"frames": 1, "tracks": [], "keys": "", "shown": [], "showing": "", "faces": [], "strengths": ""}
 FULL = (12, 4, 12, 4, 8, 4)  # position, color, normal, uv, weights, bones
 
@@ -60,6 +61,38 @@ def read(assets, model_file, move_file, picture=None, nodes=()):
         return _read(assets, model_file.replace("\\", "/"), move_file, picture, nodes)
     except DAMAGE:
         raise AssetError("these effects have a layout the tool does not know") from None
+
+
+def read_targets(assets, model_file, move_file, nodes=()):
+    """Where a scene has its enemies.
+
+    Every enemy follows a node "Target01|ActTarget". The node "SeqTarget" below it says what the
+    enemy does: it stands while its place is 0, and shows its damage move while y is something else.
+    """
+    try:
+        model = Model(unpack(assets.read(model_file.replace("\\", "/")))[1], scene=True)
+        paths = motion.paths(model.nodes)
+        found = {TARGET.sub("", path): n for n, path in enumerate(paths) if TARGET.search(path)}
+        exact, keep, targets = {path: n for n, path in enumerate(paths)}, set(), []
+        for path in sorted(found, key=lambda p: int(p[-2:])):
+            place = found[path]
+            sign = exact.get(paths[place] + "|SeqTarget", -1)
+            targets.append((place, sign))
+            for node in (place, sign):
+                while node >= 0:
+                    keep.add(node)
+                    node = model.nodes[node][1]
+        keep = sorted(keep)
+        number = {node: n for n, node in enumerate(keep)}
+        number[-1] = -1
+        names = [paths[n] for n in keep]
+        move = motion.read_move(unpack(assets.read(move_file))[1], names, [])
+    except DAMAGE:
+        raise AssetError("this scene has a layout the tool does not know") from None
+    return {"skeleton": {"parents": [number[model.nodes[n][1]] for n in keep], "joints": [-1] * len(keep), "binds": "",
+                         "rest": pack(b"".join(struct.pack("<14f", *model.nodes[n][3]) for n in keep)), "head": -1, "root": 0},
+            "move": {key: move[key] for key in STILL}, "switches": _switches(nodes, names),
+            "targets": [[number[place], number[sign]] for place, sign in targets]}
 
 
 def _switches(nodes, paths):

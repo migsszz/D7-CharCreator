@@ -69,7 +69,13 @@ BODY_FIELDS = ("width", "height", "cellSize", "cellType", "hitRadius", "activate
                "normalAttack_Giant", "attack_Giant")
 
 # What characters from older versions may not have yet.
-BLANK = {"look": {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {}}, "portrait": False, "cutin": False}
+BLANK = {"look": {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {}}, "portrait": False, "cutin": False,
+         "voice": "own"}
+# What a voice can be tried with: label, kinds of lines
+VOICE_LINES = (("Attack", ("ATTACK1", "ATTACK2", "POW_ATTACK")), ("Skill", ("ATTACK_DECLARE", "FINISH_BLOW")),
+               ("Damage", ("DAMAGE",)), ("Defeat", ("DEFEAT",)), ("Healing", ("HEAL",)), ("Level up", ("LV_UP",)),
+               ("Turn", ("TURN_START",)), ("Victory", ("STAGE_CLEAR",)))
+STAND, DAMAGE = 0, 30000  # moves
 
 
 class CreatorError(Exception):
@@ -294,7 +300,7 @@ class Game:
         self.assets = Assets(self.folder, self._mods(), skip=(MOD,))
         self.sources = OrderedDict()
         self.scenes = None
-        self.sounds = None
+        self.sounds = self.voices = None
 
     def _mods(self):
         """Mods that are switched on, in loading order. Without a list the loader loads all."""
@@ -476,6 +482,9 @@ class Game:
         out["look"] = self._check_look(spec.get("look"), problems, number)
         out["color"] = number(spec.get("color"), "Color", 0,
                               self.color_count(self._body(base["ID"], out["look"])) - 1)
+        out["voice"] = spec.get("voice", "own")
+        if out["voice"] != "own" and (type(out["voice"]) is not int or out["voice"] and out["voice"] not in self._voices()):
+            problems.append("The chosen voice is not in the game's tables.")
         out["cost"] = number(spec.get("cost"), "Mana cost", 0, 99999999)
         level = spec.get("level")
         out["level"] = "max" if level == "max" else number(level, "Starting level", 1, 10000)
@@ -637,13 +646,14 @@ class Game:
             raise CreatorError("This skill has no scene of its own.")
         return found[part], script, part
 
-    def _stage(self, spec, ident):
+    def _stage(self, spec, ident, targets=1, enemy=None):
         """(model row of a scene, what its script does during it or None)."""
+        klass = self.tables["characlass"].get(enemy["voiceID"]) if enemy else None
         base, look, _, _ = self._shown(spec)
         row, script, part = self._scene(self._body(base, look), ident)
         try:
             for data in motion.scripts(self.assets, script):
-                found = stage.read(data, self.scenes, row, part)
+                found = stage.read(data, self.scenes, row, part, targets, klass["enumName"] if klass else None)
                 if found:
                     return row, found
         except AssetError:
@@ -687,6 +697,79 @@ class Game:
         out["missing"] = list(dict.fromkeys(out["missing"]))
         return out
 
+    def screen(self, spec, ident):
+        """Fades of the screen and what the script does to the camera of the scene."""
+        acts = self._stage(spec, ident)[1]
+        return {"known": acts is not None, "fades": acts.fades if acts else [], "camera": acts.camera if acts else [],
+                "shakes": acts.shakes if acts else []}
+
+    def _targets(self, spec, ident):
+        """The places for enemies in a scene."""
+        row = self._stage(spec, ident)[0]
+        try:
+            return effects.read_targets(self.assets, row["modelFileName"], row["animeFileName"])
+        except AssetError as error:
+            raise CreatorError("The enemies cannot be shown: %s." % str(error).rstrip(".")) from None
+
+    def enemies(self, spec, ident, enemy, many):
+        """Where the enemies of a skill scene are, and what the script does to them."""
+        out, row = self._targets(spec, ident), self._base(enemy if type(enemy) is int else None)
+        if not many:
+            out["targets"] = out["targets"][:1]
+        acts = self._stage(spec, ident, max(1, len(out["targets"])), row)[1]
+        out["steps"] = [acts.enemies.get(n + 1, []) if acts else [] for n in range(len(out["targets"]))]
+        return out
+
+    def enemy(self, ident):
+        """The model of an enemy with its two moves."""
+        row = self._base(ident if type(ident) is int else None)
+        spec = {"base": row["ID"], "color": row["colorID"], "look": BLANK["look"]}
+        out = {"model": self.preview(spec), "scale": self.tables["model"][row["modelID"]]["scale"] / 100}
+        for name, move in (("stand", STAND), ("damage", DAMAGE)):
+            try:
+                out[name] = self.move(spec, move)
+            except CreatorError:
+                out[name] = None
+        return out
+
+    def _voices(self):
+        """{voice: {kind of line: [lines]}}"""
+        if self.voices is None:
+            lists, out = self._sound_tables(), {}
+            kinds = {n: row["enumName"].replace("VOICE_TYPE_", "") for n, row in lists["voicetype"].items()}
+            for ident, row in lists["voice"].items():
+                own = out.setdefault(row["voiceId"], {})
+                for kind in row["types"]:
+                    own.setdefault(kinds.get(kind), []).append(ident)
+            self.voices = out
+        return self.voices
+
+    def voice_list(self):
+        """Every voice that has lines, with the characters who use it."""
+        users, voices, first = {}, self._voices(), {}
+        for row in self.tables["character"].values():
+            name = tables.clean(row["name"]["en"])
+            if row["ID"] not in CHARACTER_IDS and name:
+                names = users.setdefault(row["voiceID"], [])
+                first.setdefault(row["voiceID"], row)
+                if name not in names:
+                    names.append(name)
+        return [{"id": 0, "name": "No voice", "title": "", "base": 0, "users": []}] + [
+            {"id": n, "name": users[n][0], "title": tables.clean(first[n]["tribalName"]["en"]), "base": first[n]["ID"],
+             "users": users[n][1:6]} for n in voices if n and n in users]
+
+    def voice(self, base, ident):
+        """Lines to try a voice with. ident: a voice or "own"."""
+        ident = self._base(base if type(base) is int else None)["voiceID"] if ident == "own" else ident
+        known = self._voices().get(ident, {}) if type(ident) is int else {}
+        out = []
+        for label, kinds in VOICE_LINES:
+            ids = [n for kind in kinds for n in known.get(kind, ())]
+            ids = [n for n in dict.fromkeys(ids) if any(self._sound_file("voice", n, lang)[0] for lang in sound.VOICES)][:20]
+            if ids:
+                out.append({"name": label, "ids": ids})
+        return {"id": ident, "lines": out}
+
     def _sound_tables(self):
         with self.lock:
             if self.sounds is None:
@@ -697,20 +780,27 @@ class Game:
                     raise CreatorError("The game's lists of sounds could not be read.") from None
             return self.sounds
 
-    def heard(self, spec, ident):
-        """The sounds of a skill scene with their frames."""
-        acts = self._stage(spec, ident)[1]
+    def heard(self, spec, ident, enemy=None, many=False):
+        """The sounds of a skill scene with their frames. enemy: the character that is hit, or None."""
+        foe, count = self._base(enemy) if type(enemy) is int else None, 1
+        if foe and many:
+            count = max(1, len(self._targets(spec, ident)["targets"]))
+        acts = self._stage(spec, ident, count, foe)[1]
         if not acts:
             return {"known": False, "sounds": [], "missing": 0}
-        lists, base = self._sound_tables(), self.tables["character"].get(spec.get("base"))
+        lists, voice = self._sound_tables(), spec.get("voice", "own")
+        if voice == "own":
+            voice = self._base(spec.get("base"))["voiceID"]
         out, missing = [], 0
         for event in acts.sounds:
             kind, ids = event["kind"], event["ids"]
-            if kind == "type":
-                kind = "voice"
-                types = {n for n, row in lists["voicetype"].items() if row["enumName"] in ids}
-                ids = [n for n, row in lists["voice"].items()
-                       if base and row["voiceId"] == base["voiceID"] and types & set(row["types"])][:20]
+            if kind == "enemy" and not foe:
+                continue
+            if kind in ("type", "enemy"):
+                known = self._voices().get(foe["voiceID"] if kind == "enemy" else voice)
+                if not known:  # a character without a voice
+                    continue
+                kind, ids = "voice", known.get(ids[0].replace("VOICE_TYPE_", ""), [])[:20]
             ids = [n for n in ids if any(self._sound_file(kind, n, lang)[0] for lang in sound.VOICES)]
             missing += not ids
             if ids:
@@ -919,6 +1009,8 @@ class Game:
             row["feature"].append(FEATURE_UNIQUE)
         for key in list(NUMBERS) + list(LISTS):
             row[key] = spec[key]
+        if spec["voice"] != "own":
+            row["voiceID"] = spec["voice"]
         if _look(spec["look"]):
             body = self._body(spec["base"], spec["look"])
             row.update({key: body[key] for key in BODY_FIELDS}, modelID=_model_id(ident), colorID=0)
