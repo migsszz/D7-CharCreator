@@ -89,6 +89,8 @@ class App:
             return self.need().skills(body.get("spec"), body.get("skills"))
         if path == "/api/move":
             return self.need().move(body.get("spec"), body.get("move"))
+        if path == "/api/effects":
+            return self.need().effects(body.get("spec"), body.get("move"))
         if path == "/api/remove":
             self.need().remove(body.get("id"))
             return {}

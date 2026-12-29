@@ -98,6 +98,32 @@ class Texture:
         return words.tobytes()
 
 
+def raw_levels(blob, largest):
+    """(format name, [(width, height, data)]) of the levels up to a size, as they are stored."""
+    if blob[:8] != b"NMPLTEX1":
+        raise AssetError("not a texture")
+    head, data = unpack(blob)
+    if len(head) < 0x40:
+        raise AssetError("not a texture")
+    width, height = struct.unpack_from("<2I", head, 0x18)
+    kind = {BC1: "bc1", BC3: "bc3", BC7: "bc7"}.get(head[0x14])
+    if head[0x17] & 2 or not kind or not 4 <= width <= 8192 or not 4 <= height <= 8192 or width % 4 or height % 4:
+        raise AssetError("unsupported texture")
+    out, at = [], 0
+    for level in range(max(head[0x25], 1)):
+        w, h = max(1, width >> level), max(1, height >> level)
+        size = (w + 3) // 4 * ((h + 3) // 4) * (8 if kind == "bc1" else 16)
+        if at + size > len(data):
+            raise AssetError("damaged texture")
+        out.append((w, h, data[at:at + size]))
+        at += size
+        if w == h == 1:
+            break
+    while len(out) > 1 and max(out[0][:2]) > largest and not (out[1][0] % 4 or out[1][1] % 4):
+        del out[0]
+    return kind, out
+
+
 def _set_ends(words, at, four, a, b):
     """Store new end colors. Their order selects the block mode, so it must not change."""
     if four and a == b:

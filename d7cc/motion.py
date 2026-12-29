@@ -4,7 +4,7 @@ Both start with a 32 byte header like models do.
 NMBS: rows of move number, first frame, file name.
 NMBA: chunks like in models.
   TIME  the frames: 5 floats (the last is the frames per second), then their number
-  TRSA  per node of the skeleton a list of tracks: 14 scale, 15 rotation, 16 place
+  TRSA  per node of the skeleton a list of tracks: 14 scale, 15 rotation, 16 place, 18 shown or not
   BLSA  per face shape one track with its strength
   CAMA  the camera of a skill scene: its height of view in degrees, and more
 A track has one key, or one per frame. Rotations are angles around x, then y, then z,
@@ -18,6 +18,7 @@ import struct
 from .archive import DAMAGE, MAGIC, AssetError, unpack
 
 CHANNELS = {14: 0, 15: 1, 16: 2}
+SHOWN = 18
 MAX_FRAMES = 20000
 UNKNOWN = "this animation has a layout the tool does not know"
 # Hand poses that the game lays over other moves. Alone they show nothing.
@@ -150,7 +151,7 @@ def _read_fov(d, frames):
         spot += step
 
 
-def _read_move(data, nodes, shapes):
+def _chunks(data):
     if data[:4] != b"NMA\0":
         raise AssetError("not an animation")
     chunks, at = {}, 32
@@ -163,6 +164,35 @@ def _read_move(data, nodes, shapes):
             break
         chunks[name] = data[at + 32:at + size]
         at += size
+    return chunks
+
+
+def read_changes(data, frames):
+    """{(material name, value name): one float per frame, or one for all} of a skill scene."""
+    d = _chunks(data).get(b"SHDA", b"")
+    out, at = {}, 28
+    for _ in range(struct.unpack_from("<I", d, 20)[0] if d else 0):
+        name, size = struct.unpack_from("<2I", d, at + 4)
+        owner, spot, end = _text(d, at + name).encode("utf-8"), at + 12, at + size if size else len(d)
+        while True:
+            step, label, _, count = struct.unpack_from("<2I2H", d, spot)
+            length = 12 + 8 * count
+            if count not in (1, frames) or spot + length > min(end, len(d)) or (step and step < length):
+                raise AssetError(UNKNOWN)
+            out[owner, _text(d, at + label)] = b"".join(d[k + 4:k + 8] for k in range(spot + 12, spot + length, 8))
+            if not step:
+                break
+            spot += step
+        if not size:
+            break
+        if size < 12:
+            raise AssetError(UNKNOWN)
+        at = end
+    return out
+
+
+def _read_move(data, nodes, shapes):
+    chunks = _chunks(data)
     time, d = chunks.get(b"TIME", b""), chunks.get(b"TRSA", b"")
     rate, frames = struct.unpack_from("<fI", time, 16)
     head = struct.unpack_from("<7I", d)
@@ -180,7 +210,7 @@ def _read_move(data, nodes, shapes):
         if size < 32:  # 0 marks the last one
             break
         at += size
-    tracks, keys, at, total = [], [], 28, 0
+    tracks, keys, shown, showing, at, total = [], [], [], [], 28, 0
     for _ in range(head[5]):
         name, size = struct.unpack_from("<I", d, at + 16)[0], struct.unpack_from("<I", d, at + 28)[0]
         spot, end = at + 32, at + size if size else len(d)
@@ -199,6 +229,12 @@ def _read_move(data, nodes, shapes):
                 raise AssetError(UNKNOWN)
             if fov and path == fov[0] and channel in CHANNELS:
                 camera[channel] = b"".join(d[k + 4:k + 16] for k in range(spot + 12, spot + length, 20))
+            if node is not None and channel == SHOWN:
+                on = bytes(struct.unpack_from("<f", d, k + 4)[0] > .5
+                           for k in range(spot + 12, spot + length, 20))
+                if 0 in on:
+                    shown.append([node, count])
+                    showing.append(on)
             if node is not None and channel in CHANNELS:
                 tracks.append([node, CHANNELS[channel], count])
                 keys.extend(d[k + 4:k + 16] for k in range(spot + 12, spot + length, 20))
@@ -228,4 +264,4 @@ def _read_move(data, nodes, shapes):
     if fov and 15 in camera and 16 in camera:
         view = {"turns": pack([camera[15]]), "places": pack([camera[16]]), "heights": pack([fov[1]])}
     return {"frames": frames, "rate": rate, "tracks": tracks, "keys": pack(keys),
-            "faces": faces, "strengths": pack(strengths), "camera": view}
+            "faces": faces, "strengths": pack(strengths), "camera": view, "shown": shown, "showing": pack(showing)}

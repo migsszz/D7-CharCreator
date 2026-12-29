@@ -74,3 +74,4 @@ input[type=range] { padding: 0; }
 .moves { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 8px; margin-top: 8px; align-items: center; }
 .moves .count { text-align: right; font-variant-numeric: tabular-nums; }
 .away { position: absolute; left: 0; right: 0; bottom: 0; margin: 0; padding: 10px; text-align: center; font-size: 13px; color: var(--soft); pointer-events: none; }
+.choice:not([hidden]) { display: block; margin: 4px 0; }

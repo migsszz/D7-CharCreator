@@ -125,6 +125,35 @@ def nmb(name, height, shape_names=("BS_Close", "Look_Up"), hair_joint="Hair1", k
     return out.write()
 
 
+def effect_model():
+    """A skill scene: a glow that belongs to a node, a solid prop, a stand-in for the ground, and one lost texture."""
+    out = Model.__new__(Model)
+    out.data = b"NMB\0" + bytes(28)
+    material = lambda name, technique, file, clear=0.0: {
+        "name": name, "flags": 5, "kind": 19, "technique": technique,
+        "params": [(5, b"p_transparency", struct.pack("<f", clear)), (6, b"p_uvOffset", struct.pack("<2f", 0, .25)),
+                   (7, b"p_surfaceColor", struct.pack("<3f", 1, .5, 0)), (10, b"AlbedoSampler", file)]}
+    out.materials = [material(b"M_glow", b"TECHNIQUE_ADD_DISABLE_FACE_CULLING", b"common\\Glow.nltx", 1.0),
+                     material(b"M_prop", b"TECHNIQUE_OPACITY_WITH_OUTLINE", b"..\\act\\common\\glow.nltx"),
+                     material(b"M_ground", b"TECHNIQUE_OPACITY", b"common\\T_000000_Default_Ground01_D.nltx"),
+                     material(b"M_lost", b"TECHNIQUE_BLEND", b"common\\lost.nltx")]
+    spots = struct.pack("<12f", 0, 0, 0, 2, 0, 0, 0, 2, 0, 2, 2, 0)
+    uvs = struct.pack("<8e", 0, 0, 1, 0, 0, 1, 1, 1)
+    info = struct.pack("<I6f4I", 2, 0, 0, 0, 2, 2, 0, 0, 0, 0, 0)
+    plain = Mesh([spots, b"", b"", uvs, b"", b""], [], info, 0x11)
+    full = Mesh([spots, b"\x80" * 16, struct.pack("<3f", 0, 0, 1) * 4, uvs, b"", b""], [], info, 0x1B)
+    out.meshes = [plain, full, plain, plain]
+    out.indices = [array("H", [0, 1, 2, 2, 1, 3])] * 4
+    out.draws = [(n, n and 2, n, 6, 0) for n in range(4)]
+    out.mesh_draws = [(n, 1) for n in range(4)]
+    out.shape_names, out.shape_ids = [], []
+    joints = [("Effect_Group", -1, 0), ("Root", 0, 0), ("Prop", 1, 0)]
+    out.chunks = [(n, chunk(n, body)) for n, body in ((b"INFO", bytes(16)), (b"MATE", b""), (b"CLUS", b""),
+                                                      (b"MESH", b""), (b"NODE", nodes(joints)), (b"EOFC", b""))]
+    out.tail = b""
+    return out.write()
+
+
 def nmbs(rows):
     """rows: (move number, first frame, file name)."""
     records, strings = b"", b"./rig.nmbm\0"
@@ -136,8 +165,9 @@ def nmbs(rows):
     return b"NMBS" + bytes(28) + head + records + strings
 
 
-def nmba(tracks, faces=(), frames=3, camera=None):
-    """tracks: node path -> {channel: [(x, y, z)]}. faces: (shape, [strength]). camera: [height of view]."""
+def nmba(tracks, faces=(), frames=3, camera=None, changes=None):
+    """tracks: node path -> {channel: [(x, y, z)]}. faces: (shape, [strength]). camera: [height of view].
+    changes: material -> {shader value: [number]}."""
     records = b""
     for n, (node, channels) in enumerate(tracks.items()):
         body = b""
@@ -161,6 +191,18 @@ def nmba(tracks, faces=(), frames=3, camera=None):
     if camera:
         track = struct.pack("<I2HI", 0, 0, len(camera), 0) + b"".join(struct.pack("<If", 2, v) for v in camera)
         out += chunk(b"CAMA", struct.pack("<7I3I", 0, 28, 1, 1, 12, 1, 12, 0, 12 + len(track), 0) + track + b"Camera01\0")
+    if changes:
+        d = b""
+        for n, (name, values) in enumerate(changes.items()):
+            sizes = [12 + 8 * len(keys) for keys in values.values()]
+            strings, body = name.encode() + b"\0", b""
+            for k, (value, keys) in enumerate(values.items()):
+                body += struct.pack("<2I2H", sizes[k] if k < len(sizes) - 1 else 0, 12 + sum(sizes) + len(strings), 256, len(keys))
+                body += b"".join(struct.pack("<If", 2, key) for key in keys)
+                strings += value.encode() + b"\0"
+            size = 12 + len(body) + len(strings)
+            d += struct.pack("<3I", n, 12 + len(body), size if n < len(changes) - 1 else 0) + body + strings
+        out += chunk(b"SHDA", struct.pack("<7I", 0, 28, 1, 1, 12, len(changes), 12) + d)
     return b"NMA\0" + bytes(28) + out + chunk(b"EOFC", b"") + bytes(96)
 
 
@@ -202,7 +244,11 @@ def assets():
                       "Effect_Group|Hair1": {15: [(8, 8, 8)]}, "Root": {16: [(0, 0, 1), (0, 0, 2), (0, 0, 3)]}},
                      [("BS_Close", [1])], camera=[30, 40, 50])
     out.update({"data/act/%s.nmba" % n: wrapped(act_scene) for n in ("HERO_0101", "SWORD_0101_1", "SWORD_0101_2")})
-    out["data/act/FIRE_0301.nmba"] = wrapped(nmba({"Effect_Group|Root": {15: [(1, 0, 0)]}}))
+    out["data/act/FIRE_0301.nmba"] = wrapped(nmba(
+        {"Camera01": turn, "Effect_Group|Root": {15: [(1, 0, 0)], 18: [(1, 0, 0), (0, 0, 0), (1, 0, 0)]}, "Effect_Group|Root|Prop": {18: [(1, 0, 0)]}},
+        camera=[30], changes={"M_glow": {"p_transparency": [1, .5, 0], "p_uvOffset-1": [.25]}, "M_unknown": {"p_transparency": [0]}}))
+    out["data/act/FIRE_0301.nmbm"] = wrapped(effect_model())
+    out["data/act/common/glow.nltx"] = paint(RED, BLUE)
     out["data/script/act_hero_01.lua"] = (b"-- not MODEL_ANIME_ACT_FIRE_0301\nlocal MODEL_ANIME_ACT_HERO_0101 = 901\n"
                                           b"ModelReady(MODEL_ANIME_ACT_HERO_0101)")
     out["data/script/act_sword_01.lub"] = b"\x1bLua\x51\x04\x1dMODEL_ANIME_ACT_SWORD_0101_1\0\x04\x1dMODEL_ANIME_ACT_SWORD_0101_2\0"

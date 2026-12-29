@@ -556,7 +556,7 @@ class Look:
                 shape["spots"] += [struct.pack("<I", first + vertex) for vertex, _ in moved]
                 shape["moves"] += [change[:12] for _, change in moved]
             first += mesh.count
-        binds = [struct.pack("<16f", *model.joints[name][2]) for name in model.joint_names]
+        binds = [struct.pack("<16f", *bind) for bind in model.binds]
         skeleton = {"parents": [n[1] for n in model.nodes], "joints": [n[2] for n in model.nodes],
                     "rest": pack(b"".join(struct.pack("<14f", *n[3]) for n in model.nodes)),
                     "binds": pack(b"".join(binds)),

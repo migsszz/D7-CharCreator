@@ -103,6 +103,35 @@ void main() {
   color = vec4(line > 0.5 ? base * 0.25 : base * mix(vec3(0.80, 0.76, 0.84), vec3(1.0), lit), 1.0);
 }`;
 
+// Effects and props of skill scenes
+const EFFECT_VERTEX = `#version 300 es
+in vec3 position; in vec3 normal; in vec2 uv; in vec4 weights; in uvec4 bones; in vec4 tint;
+uniform mat4 camera; uniform mat4 node; uniform float grow; uniform highp sampler2D joints; uniform vec2 offset;
+out vec2 place; out vec3 facing; out vec4 shade;
+mat4 joint(uint n) {
+  int y = int(n);
+  return mat4(texelFetch(joints, ivec2(0, y), 0), texelFetch(joints, ivec2(1, y), 0), texelFetch(joints, ivec2(2, y), 0), texelFetch(joints, ivec2(3, y), 0));
+}
+void main() {
+  float all = weights.x + weights.y + weights.z + weights.w;
+  mat4 move = node;
+  if (all > 0.0) move = (joint(bones.x) * weights.x + joint(bones.y) * weights.y + joint(bones.z) * weights.z + joint(bones.w) * weights.w) / all;
+  vec3 way = mat3(move) * normal;
+  place = uv + offset; facing = way; shade = tint;
+  gl_Position = camera * vec4((move * vec4(position, 1.0)).xyz + way / max(length(way), 1e-6) * grow, 1.0);
+}`;
+const EFFECT_PIXEL = `#version 300 es
+precision highp float;
+in vec2 place; in vec3 facing; in vec4 shade;
+uniform sampler2D paint; uniform vec3 light; uniform vec4 color; uniform float line; uniform float lit; uniform float cut;
+out vec4 result;
+void main() {
+  vec4 base = texture(paint, place) * shade * color;
+  if (base.a <= cut) discard;
+  float sun = lit > 0.5 && dot(facing, facing) > 0.0 ? smoothstep(-0.12, -0.04, dot(normalize(facing), light)) : 1.0;
+  result = vec4(line > 0.5 ? base.rgb * 0.25 : base.rgb * mix(vec3(0.80, 0.76, 0.84), vec3(1.0), sun), cut < 0.0 ? base.a : 1.0);
+}`;
+
 const multiply = (a, b) => Array.from({ length: 16 }, (_, i) => {
   const row = i & 3, column = i >> 2;
   return a[row] * b[column * 4] + a[row + 4] * b[column * 4 + 1] + a[row + 8] * b[column * 4 + 2] + a[row + 12] * b[column * 4 + 3];
@@ -135,6 +164,7 @@ class Skeleton {
 
   setMove(move) {
     this.move = move;
+    this.showing = [];
     this.tracks = this.parents.map(() => [null, null, null]);
     if (!move) return;
     const keys = floats(move.keys);
@@ -144,7 +174,19 @@ class Skeleton {
     }
     const strengths = floats(move.strengths);
     at = 0;
+    const showing = fromBase64(move.showing);
+    at = 0;
+    this.showing = move.shown.map(([node, count]) => [node, showing.subarray(at, at += count)]);
+    at = 0;
     this.faces = move.faces.map(([shape, count]) => ({ shape, keys: strengths.subarray(at, at += count) }));
+  }
+
+  // Which nodes are shown. A hidden node hides everything below it.
+  shown(frame) {
+    const out = new Uint8Array(this.parents.length).fill(1);
+    for (const [node, keys] of this.showing) out[node] = keys[keys.length > 1 ? frame : 0];
+    this.parents.forEach((parent, n) => { if (parent >= 0 && !out[parent]) out[n] = 0; });
+    return out;
   }
 
   // How far the body has moved away from its resting place.
@@ -155,8 +197,8 @@ class Skeleton {
 
   strengths(frame) { return this.move ? this.faces.map(f => [f.shape, f.keys[f.keys.length > 1 ? frame : 0]]) : []; }
 
-  pose(frame) {
-    const out = new Float32Array(this.count * 16), world = this.worlds(frame);
+  pose(frame, world = this.worlds(frame)) {
+    const out = new Float32Array(this.count * 16);
     this.joints.forEach((joint, n) => { if (joint >= 0) out.set(multiply(world[n], this.binds[n]), joint * 16); });
     return out;
   }
@@ -177,30 +219,166 @@ class Skeleton {
   }
 }
 
+function makeProgram(gl, vertex, pixel, inputs) {
+  const program = gl.createProgram();
+  for (const [kind, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, pixel]]) {
+    const shader = gl.createShader(kind);
+    gl.shaderSource(shader, text);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+  }
+  inputs.forEach((name, i) => gl.bindAttribLocation(program, i, name));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("This browser cannot show 3D models.");
+  const at = {};
+  for (let i = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i--;) {
+    const { name } = gl.getActiveUniform(program, i);
+    at[name] = gl.getUniformLocation(program, name);
+  }
+  return { program, at };
+}
+
+function jointTexture(gl) {
+  const texture = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.activeTexture(gl.TEXTURE0);
+  return texture;
+}
+
+// The effects and props of one skill scene.
+class Effects {
+  constructor(gl, data) {
+    this.gl = gl;
+    this.draws = data.draws;
+    this.skeleton = new Skeleton(data.skeleton);
+    this.skeleton.setMove(data.move);
+    this.frames = data.move.frames;
+    this.materials = data.materials.map(m => ({ ...m, changes: Object.fromEntries(Object.entries(m.changes).map(([k, v]) => [k, floats(v)])) }));
+    Object.assign(this, makeProgram(gl, EFFECT_VERTEX, EFFECT_PIXEL, ["position", "normal", "uv", "weights", "bones", "tint"]));
+    this.array = gl.createVertexArray();
+    gl.bindVertexArray(this.array);
+    this.buffers = [];
+    const upload = (kind, text) => { const b = gl.createBuffer(); this.buffers.push(b); gl.bindBuffer(kind, b); gl.bufferData(kind, fromBase64(text), gl.STATIC_DRAW); };
+    const input = (n, text, size, kind, even) => { upload(gl.ARRAY_BUFFER, text); gl.enableVertexAttribArray(n); gl.vertexAttribPointer(n, size, kind, even, 0, 0); };
+    input(0, data.positions, 3, gl.FLOAT, false);
+    input(1, data.normals, 3, gl.FLOAT, false);
+    input(2, data.uvs, 2, gl.HALF_FLOAT, false);
+    input(5, data.colors, 4, gl.UNSIGNED_BYTE, true);
+    this.skinned = Boolean(data.weights);
+    if (this.skinned) {
+      input(3, data.weights, 4, gl.HALF_FLOAT, false);
+      upload(gl.ARRAY_BUFFER, data.bones);
+      gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, 0, 0);
+      this.pose = jointTexture(gl);
+    }
+    upload(gl.ELEMENT_ARRAY_BUFFER, data.indices);
+    gl.bindVertexArray(null);
+    const s3tc = gl.getExtension("WEBGL_compressed_texture_s3tc"), bptc = gl.getExtension("EXT_texture_compression_bptc");
+    const formats = { bc1: s3tc && s3tc.COMPRESSED_RGBA_S3TC_DXT1_EXT, bc3: s3tc && s3tc.COMPRESSED_RGBA_S3TC_DXT5_EXT, bc7: bptc && bptc.COMPRESSED_RGBA_BPTC_UNORM_EXT };
+    this.textures = data.textures.map(({ kind, levels }) => {
+      if (!formats[kind]) return null;
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      levels.forEach(([w, h, text], n) => gl.compressedTexImage2D(gl.TEXTURE_2D, n, formats[kind], w, h, 0, fromBase64(text)));
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, levels.length - 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levels.length > 1 ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+      return texture;
+    });
+    this.missing = data.missing + this.textures.filter(t => !t).length;
+  }
+
+  free() {
+    const gl = this.gl;
+    this.textures.forEach(t => gl.deleteTexture(t));
+    this.buffers.forEach(b => gl.deleteBuffer(b));
+    gl.deleteTexture(this.pose || null);
+    gl.deleteVertexArray(this.array);
+    gl.deleteProgram(this.program);
+  }
+
+  // What to draw in a frame, in order: solid things, then see-through ones from back to front.
+  list(frame, eye) {
+    const world = this.skeleton.worlds(frame), shown = this.skeleton.shown(frame), solid = [], clear = [];
+    for (const draw of this.draws) {
+      const material = this.materials[draw.material], texture = this.textures[material.texture];
+      if (!texture || !shown[draw.node]) continue;
+      const now = (name, rest) => { const k = material.changes[name]; return k ? k[k.length > 1 ? frame : 0] : rest; };
+      const alpha = Math.max(0, Math.min(1, 1 - now("clear", material.clear)));
+      if (alpha < .004) continue;
+      const m = world[draw.node], [x, y, z] = draw.middle;
+      const away = Math.hypot(...[0, 1, 2].map(k => m[k] * x + m[k + 4] * y + m[k + 8] * z + m[k + 12] - eye[k]));
+      const size = draw.size * Math.max(...[0, 4, 8].map(k => Math.hypot(m[k], m[k + 1], m[k + 2])));
+      const item = { draw, material, texture, matrix: m, color: [0, 1, 2].map(k => now(`color${k}`, material.color[k])).concat(alpha),
+        offset: [0, 1].map(k => now(`offset${k}`, material.offset[k])),
+        // Domes around the viewer are the background.
+        away: away < size && draw.count > 12 ? away + size : away };
+      (material.kind === "opaque" || material.kind === "test" ? solid : clear).push(item);
+    }
+    return { solid, clear: clear.sort((a, b) => b.away - a.away), pose: this.skinned ? this.skeleton.pose(frame, world) : null };
+  }
+
+  draw({ solid, clear, pose }, camera, light, width) {
+    const gl = this.gl, at = this.at;
+    gl.useProgram(this.program);
+    gl.bindVertexArray(this.array);
+    if (!pose) { gl.vertexAttrib4f(3, 0, 0, 0, 0); gl.vertexAttribI4ui(4, 0, 0, 0, 0); }  // no joints
+    gl.uniformMatrix4fv(at.camera, false, camera);
+    gl.uniform3f(at.light, ...light);
+    gl.uniform1i(at.joints, 1);
+    if (pose) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.pose);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 4, this.skeleton.count, 0, gl.RGBA, gl.FLOAT, pose);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    const paint = (item, line) => {
+      const { draw, material } = item, mirrored = flips(item.matrix);
+      if (material.bothSides && !line) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE);
+      gl.cullFace(Boolean(line) === mirrored ? gl.BACK : gl.FRONT);
+      gl.uniform1f(at.line, line ? 1 : 0);
+      gl.uniform1f(at.grow, line);
+      gl.uniform1f(at.cut, material.kind === "test" ? .5 : material.kind === "opaque" ? 0 : -1);
+      gl.uniform1f(at.lit, material.kind === "opaque" && material.glow < .5 ? 1 : 0);
+      gl.uniformMatrix4fv(at.node, false, item.matrix);
+      gl.uniform4f(at.color, ...item.color);
+      gl.uniform2f(at.offset, ...item.offset);
+      gl.bindTexture(gl.TEXTURE_2D, item.texture);
+      gl.drawElements(gl.TRIANGLES, draw.count, gl.UNSIGNED_INT, draw.start * 4);
+    };
+    for (const item of solid) { if (item.material.outline) paint(item, width); paint(item, 0); }
+    gl.enable(gl.BLEND);
+    gl.depthMask(false);
+    for (const item of clear) {
+      const { kind } = item.material;
+      gl.blendEquation(kind === "sub" ? gl.FUNC_REVERSE_SUBTRACT : gl.FUNC_ADD);
+      // The picture itself stays solid.
+      gl.blendFuncSeparate(gl.SRC_ALPHA, kind === "blend" ? gl.ONE_MINUS_SRC_ALPHA : gl.ONE, gl.ZERO, gl.ONE);
+      paint(item, 0);
+    }
+    gl.blendEquation(gl.FUNC_ADD);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.CULL_FACE);
+    gl.bindVertexArray(null);
+  }
+}
+
+// Whether a matrix mirrors, which turns front into back.
+const flips = m => m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]) < 0;
+
 class Viewer {
   constructor(canvas) {
     this.canvas = canvas;
     const gl = this.gl = canvas.getContext("webgl2", { antialias: true, alpha: true });
     if (!gl) throw new Error("This browser cannot show 3D models (WebGL 2 is off).");
-    const program = gl.createProgram();
-    for (const [kind, text] of [[gl.VERTEX_SHADER, VERTEX_SHADER], [gl.FRAGMENT_SHADER, PIXEL_SHADER]]) {
-      const shader = gl.createShader(kind);
-      gl.shaderSource(shader, text);
-      gl.compileShader(shader);
-      gl.attachShader(program, shader);
-    }
-    ["position", "normal", "uv", "weights", "bones"].forEach((name, i) => gl.bindAttribLocation(program, i, name));
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("This browser cannot show 3D models.");
-    gl.useProgram(program);
-    this.at = Object.fromEntries(["camera", "grow", "light", "line", "posed", "joints"].map(n => [n, gl.getUniformLocation(program, n)]));
+    Object.assign(this, makeProgram(gl, VERTEX_SHADER, PIXEL_SHADER, ["position", "normal", "uv", "weights", "bones"]));
+    gl.useProgram(this.program);
+    this.effects = null; this.alone = false;
     this.buffers = Array.from({ length: 6 }, () => gl.createBuffer());
-    this.pose = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.pose);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.activeTexture(gl.TEXTURE0);
+    this.pose = jointTexture(gl);
     gl.uniform1i(this.at.joints, 1);
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
@@ -271,7 +449,8 @@ class Viewer {
     this.shapes = model.shapes.map(s => ({ spots: new Uint32Array(fromBase64(s.spots).buffer), moves: floats(s.moves) }));
     this.skeleton = new Skeleton(model.skeleton);
     this.matrices = null;
-    this.camera = null; this.along = [0, 0, 0];
+    this.camera = null; this.along = [0, 0, 0]; this.alone = false;
+    this.setEffects(null);
     this.shaped = "[]";
     const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
     for (let i = 0; i < spots.length; i++) { const k = i % 3; low[k] = Math.min(low[k], spots[i]); high[k] = Math.max(high[k], spots[i]); }
@@ -289,9 +468,17 @@ class Viewer {
   // A move from the server, or null for the resting pose.
   setMove(move) {
     this.skeleton.setMove(move);
+    this.alone = Boolean(move && move.alone);
     const camera = move && move.camera;
     this.camera = camera ? { turns: floats(camera.turns), places: floats(camera.places), heights: floats(camera.heights) } : null;
     this.showFrame(move ? move.first : 0);
+  }
+
+  // The effects of the scene from the server, or null.
+  setEffects(data) {
+    if (this.effects) this.effects.free();
+    this.effects = null;
+    if (data) this.effects = new Effects(this.gl, data);
   }
 
   showFrame(frame) {
@@ -313,6 +500,7 @@ class Viewer {
     this.along = skeleton.move && skeleton.move.scene ? skeleton.moved(frame) : [0, 0, 0];
     if (this.matrices) {
       gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.pose);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 4, skeleton.count, 0, gl.RGBA, gl.FLOAT, this.matrices);
       gl.activeTexture(gl.TEXTURE0);
     }
@@ -365,6 +553,7 @@ class Viewer {
     this.draw();
   }
 
+  // With a size: a picture of the character alone, on a clear background.
   draw(width, height) {
     const gl = this.gl, canvas = this.canvas;
     const ratio = Math.min(window.devicePixelRatio || 1, 2);
@@ -372,7 +561,9 @@ class Viewer {
     if (!w || !h) return;
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     gl.viewport(0, 0, w, h);
-    gl.clearColor(0, 0, 0, 0);
+    const effects = !width && this.effects && this.frame < this.effects.frames ? this.effects : null;
+    // Light can only be added to something dark.
+    gl.clearColor(...(effects ? [.11, .11, .15, 1] : [0, 0, 0, 0]));
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!this.model) return;
     let lens = 4, half = this.reach / this.zoom, rotate, view;
@@ -401,13 +592,16 @@ class Viewer {
     }
     const lensing = [lens * h / w, 0, 0, 0, 0, lens, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0];
     const whole = multiply(lensing, view);
-    this.inShot = this.camera && this.sceneCamera ? this.sees(whole) : true;
+    this.inShot = this.camera && this.sceneCamera && !this.alone ? this.sees(whole) : true;
+    gl.useProgram(this.program);
+    if (this.matrices) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.pose); gl.activeTexture(gl.TEXTURE0); }
     gl.uniformMatrix4fv(this.at.camera, false, whole);
     gl.uniform1i(this.at.posed, this.matrices ? 1 : 0);
     // The light stays at the viewer's upper left.
     const light = [-.4, .5, .77];
-    gl.uniform3f(this.at.light, ...[0, 1, 2].map(i => rotate[i * 4] * light[0] + rotate[i * 4 + 1] * light[1] + rotate[i * 4 + 2] * light[2]));
-    for (const outline of [true, false]) {
+    const sun = [0, 1, 2].map(i => rotate[i * 4] * light[0] + rotate[i * 4 + 1] * light[1] + rotate[i * 4 + 2] * light[2]);
+    gl.uniform3f(this.at.light, ...sun);
+    for (const outline of this.alone ? [] : [true, false]) {
       gl.cullFace(outline ? gl.FRONT : gl.BACK);
       gl.uniform1f(this.at.line, outline ? 1 : 0);
       gl.uniform1f(this.at.grow, outline ? Math.min(half, this.reach * .5) * .006 : 0);
@@ -416,6 +610,11 @@ class Viewer {
         gl.bindTexture(gl.TEXTURE_2D, this.textures[part.texture]);
         gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, part.start * 4);
       }
+    }
+    if (effects) {
+      const eye = [0, 1, 2].map(k => -(view[k * 4] * view[12] + view[k * 4 + 1] * view[13] + view[k * 4 + 2] * view[14]));
+      effects.draw(effects.list(this.frame, eye), whole, sun, Math.min(half, this.reach * .5) * .006);
+      gl.cullFace(gl.BACK);
     }
   }
 

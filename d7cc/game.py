@@ -9,7 +9,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from . import looks, motion, tables, texture
+from . import effects, looks, motion, tables, texture
 from .archive import AssetError, Assets, pack, unpack
 from .tables import LANGS
 
@@ -626,18 +626,33 @@ class Game:
                             "name": name + (" (part %d)" % (part + 1) if len(rows) > 1 else "")})
         return out
 
+    def _scene(self, body, ident):
+        """The model row of a skill scene. ident: "skill.part"."""
+        found = part = None
+        if isinstance(ident, str) and re.fullmatch(r"\d{1,9}\.\d{1,3}", ident):
+            skill, part = map(int, ident.split("."))
+            found = self._scenes(body, skill)[0]
+        if not found or part >= len(found):
+            raise CreatorError("This skill has no scene of its own.")
+        return found[part]
+
+    def effects(self, spec, ident):
+        """The effects and props of a skill scene."""
+        base, look, _, _ = self._shown(spec)
+        row = self._scene(self._body(base, look), ident)
+        try:
+            return effects.read(self.assets, row["modelFileName"], row["animeFileName"])
+        except AssetError as error:
+            raise CreatorError("The effects cannot be shown: %s." % str(error).rstrip(".")) from None
+
     def move(self, spec, ident):
         """The keys of one move for the body of a spec."""
         base, look, color, _ = self._shown(spec)
         body = self._body(base, look)
         scene = isinstance(ident, str)
         if scene:
-            skill, _, part = ident.partition(".")
-            found = self._scenes(body, int(skill))[0] if re.fullmatch(r"\d{1,9}\.\d{1,3}", ident) else []
-            if not found or int(part) >= len(found):
-                raise CreatorError("This skill has no scene of its own.")
-            row = found[int(part)]
-            move = {"name": tables.clean(self.tables["act"][int(skill)]["name"]["en"]), "first": 0,
+            row = self._scene(body, ident)
+            move = {"name": tables.clean(self.tables["act"][int(ident.partition(".")[0])]["name"]["en"]), "first": 0,
                     "file": row["animeFileName"]}
         else:
             move = next((m for m in self._moves(body)[0] if m["id"] == ident), None)
@@ -649,9 +664,9 @@ class Game:
                                     [n.decode("utf-8", "replace") for n in model.shaped_names()])
         except AssetError as error:
             raise CreatorError("The move %s cannot be shown: %s." % (move["name"], str(error).rstrip("."))) from None
-        if scene and not any(model.nodes[node][2] >= 0 for node, _, _ in data["tracks"]):
-            raise CreatorError("The scene of %s only has effects. The character plays a normal move." % move["name"])
-        return {**data, "scene": scene, "first": move["first"] if move["first"] < data["frames"] else 0}
+        # Some scenes only have effects: the character plays a normal move before them.
+        alone = scene and not any(model.nodes[node][2] >= 0 for node, _, _ in data["tracks"])
+        return {**data, "scene": scene, "alone": alone, "first": move["first"] if move["first"] < data["frames"] else 0}
 
     def preview(self, spec):
         """The model for the page, from the parts of a spec that decide its shape."""

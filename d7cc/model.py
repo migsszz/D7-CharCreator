@@ -17,6 +17,9 @@ from .archive import DAMAGE, AssetError
 # Vertex streams in file order: position, color, normal, uv, 4 weights, 4 bones
 STREAMS = (12, 4, 12, 4, 8, 4)
 KINDS = {0x3B: STREAMS, 0x33: (12, 0, 12, 4, 8, 4)}  # 0x33 has no colors
+# Skill scenes leave out more. A bit per stream says what is there; weights and bones share one.
+SCENE_KINDS = {kind: tuple(size if kind & bit else 0 for size, bit in zip(STREAMS, (1, 8, 2, 16, 32, 32)))
+               for kind in range(1, 64, 2) if not kind & 4}
 SHAPE = struct.Struct("<I9f")
 VALUES = {5: 1, 6: 2, 7: 3, 8: 4}  # shader value type -> number of floats
 HEAD = "Head_M"
@@ -52,8 +55,9 @@ class Mesh:
 
 
 class Model:
-    def __init__(self, data):
+    def __init__(self, data, scene=False):
         self.data = data
+        self.kinds = SCENE_KINDS if scene else KINDS
         try:
             self._read(data)
         except DAMAGE:
@@ -180,10 +184,10 @@ class Model:
         owners, first = [], 0
         self.meshes, self.indices = [], []
         for (number, zero, draw, draws, vstart, vcount, istart, icount), info, kind in records:
-            if kind not in KINDS:
+            if kind not in self.kinds:
                 raise AssetError("this model has a vertex layout the tool does not know")
             at, streams = vertices + vstart, []
-            for size in KINDS[kind]:
+            for size in self.kinds[kind]:
                 streams.append(d[at:at + size * vcount])
                 at += size * vcount
             self.meshes.append(Mesh(streams, [[] for _ in shapes], info, kind))
@@ -249,7 +253,7 @@ class Model:
         h = struct.unpack_from("<5I2H2I", d, 0)
         # name -> (joint number, node number, inverse bind matrix); numbers -> parent name
         self.joints, at, parents, nodes = {}, 32, {}, {}
-        self.joint_names = []
+        self.joint_names, self.binds = [], []
         # Per node: name, parent, joint number or -1, and 14 numbers: size, turn, place, direction
         self.nodes = []
         total = h[5]
@@ -269,7 +273,8 @@ class Model:
                 label = _text(d, at + name).decode("utf-8", "replace")
                 self.joint_names.append(label)
                 nodes[number] = label
-                self.joints[label] = (joint, number, struct.unpack_from("<16f", d, at + 160))
+                self.binds.append(struct.unpack_from("<16f", d, at + 160))
+                self.joints[label] = (joint, number, self.binds[-1])
                 at += 64
             at += 160
         self.joint_parents = {}

@@ -185,6 +185,7 @@ function lookSection(spec, colors, touch) {
 
   // ---- animations
   const cache = new Map();
+  let effectsOf = null;
   let wanted = null, move = null, time = 0, playing = false, last = 0, ticket = 0;
   const pick = el("select", { "aria-label": "Move", onchange: e => { wanted = e.target.value || null; showMove(true); } });
   const playButton = el("button", { type: "button", className: "quiet play", disabled: true, onclick: () => play(!playing) }, "Play");
@@ -193,7 +194,8 @@ function lookSection(spec, colors, touch) {
   const count = el("span", { className: "soft count" });
   const label = () => {
     bar.value = Math.floor(time);
-    away.hidden = !move || viewer.inShot;
+    away.hidden = !move || Boolean(viewer.effects) || (viewer.inShot && !viewer.alone);
+    away.textContent = viewer.alone ? "This scene only has effects. The character is not in it." : "The character is not in this shot.";
     count.textContent = move ? `${Math.floor(time) + 1} / ${move.frames}` : "";
   };
   const tick = now => {
@@ -233,13 +235,41 @@ function lookSection(spec, colors, touch) {
     bar.disabled = playButton.disabled = !move;
     viewer.setMove(move);
     drawCamera();
+    await loadEffects(turn, body);
+    if (turn !== ticket || !canvas.isConnected) return;
     viewer.showFrame(Math.floor(time));
     label();
     play(run);
   };
+  // Effects come after the move, and only when they are wanted.
+  const loadEffects = async (turn, body) => {
+    const has = Boolean(move && move.scene);
+    effectsLine.hidden = !has;
+    effectsNote.textContent = "";
+    if (!has || !effectsBox.checked) { viewer.setEffects(null); return; }
+    viewer.setEffects(null);
+    effectsNote.textContent = "Loading the effects...";
+    try {
+      if (!effectsOf || effectsOf.body !== body) {
+        const fresh = await api("/api/effects", { spec: { base: spec.base, color: spec.color, look }, move: wanted });
+        if (turn !== ticket || !canvas.isConnected) return;
+        effectsOf = { body, fresh };
+      }
+      viewer.setEffects(effectsOf.fresh);
+      const { missing } = viewer.effects;
+      effectsNote.textContent = missing ? `${missing} picture${missing > 1 ? "s" : ""} of this scene could not be found, so a few effects are left out.` : "";
+    } catch (error) { if (turn === ticket) effectsNote.textContent = error.message; }
+  };
+  const effectsBox = el("input", { type: "checkbox", checked: true, onchange: async () => {
+    const turn = ticket;
+    await loadEffects(turn, `${bodyId()} ${wanted}`);
+    if (turn === ticket && canvas.isConnected) { viewer.draw(); label(); }
+  } });
+  const effectsNote = el("p", { className: "soft effects-note" });
+  const effectsLine = el("label", { className: "soft choice", hidden: true }, effectsBox, " Show effects and props (never part of your pictures)");
   const camera = el("input", { type: "checkbox", checked: true, onchange: () => { drawCamera(); viewer.draw(); label(); } });
-  const away = el("p", { className: "away", hidden: true }, "The character is not in this shot. The game shows effects here.");
-  const cameraLine = el("label", { className: "soft", hidden: true }, camera, " Use the skill's camera (untick to look around yourself)");
+  const away = el("p", { className: "away", hidden: true }, "The character is not in this shot.");
+  const cameraLine = el("label", { className: "soft choice", hidden: true }, camera, " Use the skill's camera (untick to look around yourself)");
   const drawCamera = () => {
     const has = Boolean(move && move.camera);
     cameraLine.hidden = !has;
@@ -369,7 +399,7 @@ function lookSection(spec, colors, touch) {
   const view = kind => el("button", { type: "button", className: "quiet", onclick: () => { if (!model) return; camera.checked = false; drawCamera(); viewer.look(kind); label(); } }, kind === "face" ? "Face" : "Whole body");
   const node = el("section", {}, el("h3", {}, "Look"), el("div", { className: "look" },
     el("div", {}, stage,
-      el("div", { className: "moves" }, pick, playButton, bar, count), cameraLine, moveNote,
+      el("div", { className: "moves" }, pick, playButton, bar, count), cameraLine, effectsLine, effectsNote, moveNote,
       el("div", { className: "row", style: "margin-top:8px" }, view("body"), view("face"), el("span", { className: "soft" }, "Drag to turn, scroll to zoom, Shift and drag to move."))),
     el("div", {},
       el("div", { className: "two" }, el("label", { className: "field" }, "Color set from the game", color), el("label", { className: "field" }, "Size (%)", size)),

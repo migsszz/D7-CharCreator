@@ -210,12 +210,47 @@ class Looks(Case):
         struct.pack_into("<I", broken, broken.find(b"TRSA") + 32 + 20, 0xFFFFFFFF)
         with self.assertRaises(AssetError):
             motion.read_move(bytes(broken), ["Root"], [])
-        with self.assertRaisesRegex(g.CreatorError, "only has effects"):
-            self.game.move(self.spec(), "501.0")
+        self.assertFalse(move["alone"])
+        alone = self.game.move(self.spec(), "501.0")
+        self.assertEqual((alone["alone"], alone["scene"], alone["tracks"]), (True, True, []))
+        self.assertTrue(alone["camera"])
         for ident in ("500.1", "77.0", "x", "500", "500.0.0", ""):
             with self.assertRaisesRegex(g.CreatorError, "no scene of its own"):
                 self.game.move(self.spec(), ident)
         self.assertIsNone(self.game.move(self.spec(), 10000)["camera"])
+
+    def test_effects(self):
+        read = lambda text, kind="f": struct.unpack("<%d%s" % (len(base64.b64decode(text)) // struct.calcsize(kind), kind),
+                                                    base64.b64decode(text))
+        scene = self.game.effects(self.spec(), "501.0")
+        self.assertEqual(scene["missing"], 1)
+        self.assertEqual([(d["node"], d["material"], d["start"], d["count"]) for d in scene["draws"]], [(0, 0, 0, 6), (2, 1, 6, 6)])
+        self.assertEqual(scene["draws"][0]["middle"], [1, 1, 0])
+        self.assertEqual(read(scene["indices"], "I"), (0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7))
+        self.assertEqual(base64.b64decode(scene["colors"]), b"\xff" * 16 + b"\x80" * 16)
+        self.assertEqual((len(read(scene["positions"])), len(read(scene["normals"])), scene["weights"], scene["bones"]), (24, 24, "", ""))
+        glow, prop, ground, lost = scene["materials"]
+        self.assertEqual((glow["kind"], glow["bothSides"], glow["outline"], glow["clear"]), ("add", True, False, 1))
+        self.assertEqual((glow["offset"], glow["color"], glow["glow"]), ([0, .25], [1, .5, 0], 0))
+        self.assertEqual({k: read(v) for k, v in glow["changes"].items()}, {"clear": (1, .5, 0), "offset1": (.25,)})
+        self.assertEqual((prop["kind"], prop["bothSides"], prop["outline"], prop["changes"]), ("opaque", False, True, {}))
+        # One file, found under two spellings. Stand-ins and lost ones are left out.
+        self.assertEqual([m["texture"] for m in (glow, prop, ground, lost)], [0, 0, None, None])
+        self.assertEqual([(t["kind"], [level[:2] for level in t["levels"]]) for t in scene["textures"]],
+                         [("bc1", [[32, 32], [16, 16], [8, 8], [4, 4], [2, 2], [1, 1]])])
+        self.assertEqual((scene["move"]["shown"], base64.b64decode(scene["move"]["showing"])), ([[1, 3]], b"\1\0\1"))
+        self.assertEqual(scene["move"]["tracks"], [[1, 1, 1]])
+        with self.assertRaisesRegex(g.CreatorError, "effects cannot be shown"):
+            self.game.effects(self.spec(), "500.0")  # its model file is not there
+        for ident in ("500.9", "x", None, 501, 10000):
+            with self.assertRaisesRegex(g.CreatorError, "no scene of its own"):
+                self.game.effects(self.spec(), ident)
+
+    def test_large_effect_textures(self):
+        kind, levels = texture.raw_levels(fake.paint(fake.RED, fake.BLUE), 8)
+        self.assertEqual((kind, [level[:2] for level in levels]), ("bc1", [(8, 8), (4, 4), (2, 2), (1, 1)]))
+        with self.assertRaises(AssetError):
+            texture.raw_levels(b"nothing", 8)
 
     def test_pictures(self):
         entry = self.save(images=self.pictures(), portrait=True, cutin=True)
