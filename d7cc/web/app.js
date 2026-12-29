@@ -127,7 +127,7 @@ function chooseBase() {
   all.onchange = box.refresh;
   show(el("div", { className: "row" }, el("h2", { className: "grow" }, "Choose a starting character"),
       el("button", { className: "quiet", onclick: homeView }, "Cancel")),
-    el("section", {}, el("p", {}, "Your character gets this one's body, animations and voice. You can change the hair, face, colors, pictures, stats and skills."), box.node));
+    el("section", {}, el("p", {}, "Your character starts as a copy of this one and keeps the voice. You can change the body, hair, face, colors, pictures, stats and skills."), box.node));
   box.input.focus();
 }
 
@@ -151,7 +151,9 @@ function lookSection(spec, colors, touch) {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => { if (viewer && model) viewer.setColors(look.colors); });
   };
-  const load = async keepView => {
+  const bodyId = () => look.body === "own" ? spec.base : look.body;
+  const owner = part => part === "body" || look[part] === "own" ? bodyId() : look[part];
+  const load = async (keepView, quiet) => {
     const turn = ++asked;
     note.hidden = false;
     note.textContent = "Loading the model...";
@@ -167,12 +169,13 @@ function lookSection(spec, colors, touch) {
       }
       model = fresh;
       viewer.setModel(model, keepView);
+      drawColors(model.colors);
       note.hidden = true;
       drawSwatches(); drawParts(); paint();
       return true;
     } catch (error) {
       if (turn !== asked) return true;
-      if (keepView) { note.hidden = true; say(error.message, true); return false; }
+      if (keepView && model) { note.hidden = true; if (!quiet) say(error.message, true); return false; }
       note.textContent = error.message;
       drawSwatches(); drawParts();
       return false;
@@ -203,30 +206,68 @@ function lookSection(spec, colors, touch) {
       Object.keys(look.colors).length ? el("button", { type: "button", className: "quiet", style: "margin-top:12px", onclick: () => { look.colors = {}; touch(); paint(); drawSwatches(); } }, "Undo all colors") : "");
   };
 
+  // Give skin on parts from other characters the color of the face.
+  const matchSkin = () => {
+    const skin = model.swatches.filter(s => s.skin), face = skin.find(s => s.part === "face");
+    if (!face) return;
+    const now = (look.colors.face || {})[face.color];
+    for (const s of skin) if (s.part !== "face") change([s], owner(s.part) === owner("face") ? now : now || face.color);
+    drawSwatches();
+  };
   const setPart = async (part, value) => {
     const before = structuredClone(look);
-    look[part] = value;
+    look[part] = value === bodyId() ? "own" : value;
     delete look.colors[part];
-    if (await load(true)) touch(); else { Object.assign(look, before); drawParts(); }
+    if (await load(true)) { matchSkin(); touch(); } else { Object.assign(look, before); drawParts(); }
+  };
+  // A new body under the head the character has now.
+  const setBody = async id => {
+    const before = structuredClone(look), beforeColor = spec.color, head = { hair: owner("hair"), face: owner("face") };
+    const wear = (hair, face) => {
+      look.body = id === spec.base ? "own" : id;
+      look.hair = hair === id ? "own" : hair;
+      look.face = face === id ? "own" : face;
+      look.colors = structuredClone(before.colors);
+      delete look.colors.body;
+      if (look.hair !== before.hair && look.hair === "own") delete look.colors.hair;
+      if (look.face !== before.face && look.face === "own") delete look.colors.face;
+      spec.color = data.bases.find(b => b.id === id).color;
+    };
+    for (const [hair, face, lost] of [[head.hair, head.face, ""], [head.hair, id, "face"], [id, head.face, "hair"], [id, id, "head"]]) {
+      wear(hair, face);
+      if (await load(true, lost !== "head")) {
+        matchSkin(); touch();
+        if (lost) say(`This body does not take a different ${lost}, so it comes with its own.`);
+        return;
+      }
+    }
+    Object.assign(look, before); spec.color = beforeColor; drawParts();
   };
   const partRow = part => {
-    const value = look[part], title = part === "hair" ? "Hair" : "Face";
-    const box = picker(() => data.bases.filter(b => b.id !== spec.base && b.tier === 0), "Search by name, title or ID",
+    const value = look[part], isBody = part === "body", title = { body: "Body", hair: "Hair", face: "Face" }[part];
+    const kind = (data.bases.find(b => b.id === spec.base) || {}).monster;
+    const all = el("input", { type: "checkbox" });
+    const fits = b => b.id !== owner(part) && b.tier === 0 && b.monster !== null && (!isBody || all.checked || b.monster === kind);
+    const box = picker(() => data.bases.filter(fits), "Search by name, title or ID",
       b => [el("strong", {}, b.name), " ", el("span", { className: "soft" }, `${b.title} · ID ${b.id}`)],
-      b => act(() => setPart(part, b.id))());
+      b => act(() => isBody ? setBody(b.id) : setPart(part, b.id))(),
+      isBody ? el("label", { className: "soft" }, all, kind ? " Show humanoids too (weapon moves and skills may not work)" : " Show monsters too (weapon moves and skills may not work)") : null);
+    all.onchange = box.refresh;
     return el("div", { className: "part" },
       el("div", { className: "row" }, el("div", { className: "grow" }, el("strong", {}, title), " ",
-          el("span", { className: "soft" }, value === "own" ? "as on this body" : `from ${nameOf(value)}`)),
-        value === "own" ? null : el("button", { type: "button", className: "quiet", onclick: act(() => setPart(part, "own")) }, "Undo")),
+          el("span", { className: "soft" }, value === "own" ? (isBody ? "of the starting character" : "as on this body") : `from ${nameOf(value)}`)),
+        value === "own" ? null : el("button", { type: "button", className: "quiet", onclick: act(() => isBody ? setBody(spec.base) : setPart(part, "own")) }, isBody ? "Undo" : "Use this body's")),
       el("details", {}, el("summary", {}, `Take the ${part} from someone else`), box.node));
   };
   const drawParts = () => {
     data.bases.forEach(b => searchable(b, b.name, b.title, String(b.id)));
-    parts.replaceChildren(...(model ? [partRow("hair"), partRow("face")] : []));
+    parts.replaceChildren(...(model ? [partRow("body"), partRow("hair"), partRow("face")] : []));
   };
 
-  const color = el("select", { onchange: e => { spec.color = Number(e.target.value); touch(); load(true); } },
-    ...Array.from({ length: colors }, (_, i) => el("option", { value: i, selected: i === spec.color }, `Color ${i + 1}`)));
+  const color = el("select", { onchange: e => { spec.color = Number(e.target.value); touch(); load(true); } });
+  const drawColors = count => color.replaceChildren(...Array.from({ length: count }, (_, i) =>
+    el("option", { value: i, selected: i === spec.color }, `Color ${i + 1}`)));
+  drawColors(colors);
   const size = el("input", { type: "number", min: 25, max: 400, step: 1, value: look.size,
     oninput: e => { look.size = e.target.value === "" ? null : Number(e.target.value); touch(); } });
   const view = kind => el("button", { type: "button", className: "quiet", onclick: () => { if (model) viewer.look(kind); } }, kind === "face" ? "Face" : "Whole body");
@@ -237,7 +278,7 @@ function lookSection(spec, colors, touch) {
       el("div", { className: "two" }, el("label", { className: "field" }, "Color set from the game", color), el("label", { className: "field" }, "Size (%)", size)),
       swatches,
       el("div", { className: "group" }, el("h4", {}, "Parts (experimental)"),
-        el("p", { className: "soft" }, "Swapped hair moves stiffly with the head. Parts from a very different body may not fit, so check the preview from all sides."), parts))));
+        el("p", { className: "soft" }, "A new body brings its own moves and size, and keeps your head, stats, skills and voice. Swapped hair moves stiffly with the head. Check the preview from all sides."), parts))));
   return { node, load };
 }
 

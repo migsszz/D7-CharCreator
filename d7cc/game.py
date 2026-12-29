@@ -63,8 +63,13 @@ LISTS = {
 }
 
 
-# What characters saved before version 0.2 do not have yet.
-BLANK = {"look": {"hair": "own", "face": "own", "size": 100, "colors": {}}, "portrait": False, "cutin": False}
+# These follow the model for every character in the game, so a new body brings its own.
+BODY_FIELDS = ("width", "height", "cellSize", "cellType", "hitRadius", "activateRadius", "moveType",
+               "weaponHandType", "partsColorID", "exColorID", "scale2D", "normalAttack",
+               "normalAttack_Giant", "attack_Giant")
+
+# What characters from older versions may not have yet.
+BLANK = {"look": {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {}}, "portrait": False, "cutin": False}
 
 
 class CreatorError(Exception):
@@ -259,7 +264,7 @@ def _learn(rows):
 
 def _look(look):
     """Whether a look needs a model of its own."""
-    return bool(look["hair"] != "own" or look["face"] != "own" or look["colors"] or look["size"] != 100)
+    return bool(look["body"] != "own" or look["hair"] != "own" or look["face"] != "own" or look["colors"] or look["size"] != 100)
 
 
 def _slots(wish):
@@ -304,7 +309,8 @@ class Game:
         path = self.mod / MANIFEST
         try:
             data = json.loads(path.read_text("utf-8"))
-            return {int(e["id"]): {"id": int(e["id"]), "wish": int(e["wish"]), "spec": {**copy.deepcopy(BLANK), **e["spec"]},
+            return {int(e["id"]): {"id": int(e["id"]), "wish": int(e["wish"]), "spec": {**copy.deepcopy(BLANK), **e["spec"],
+                                            "look": {**copy.deepcopy(BLANK["look"]), **e["spec"].get("look", {})}},
                                    "files": [str(f) for f in e.get("files", [])]}
                     for e in data["characters"]}
         except FileNotFoundError:
@@ -363,7 +369,8 @@ class Game:
                 continue
             out.append({"id": row["ID"], "name": tables.clean(row["name"]["en"]),
                         "title": tables.clean(row["tribalName"]["en"]),
-                        "unique": FEATURE_UNIQUE in row["feature"], "tier": row["jobRank"]})
+                        "unique": FEATURE_UNIQUE in row["feature"], "tier": row["jobRank"],
+                        "color": row["colorID"], "monster": self._is_monster(row)})
         return out
 
     def evilities(self):
@@ -416,6 +423,15 @@ class Game:
             spec[key] = copy.copy(row[key])
         return {"spec": spec, "colors": self.color_count(row)}
 
+    def _is_monster(self, row):
+        """True for monsters, False for humanoids, None for things like treasure chests."""
+        info = self.tables["modelinfo"].get(row["modelID"])
+        return info["modelType"] == 0 if info else None
+
+    def _body(self, base, look):
+        """The character row whose model is the body."""
+        return self._base(base if look["body"] == "own" else look["body"])
+
     def color_count(self, row):
         return max(self._colors(row), row["colorID"] + 1)
 
@@ -455,7 +471,9 @@ class Game:
         lines = lines if isinstance(lines, list) else []
         out["description"] = [text(line, "Description line %d" % (i + 1), 60, False)
                               for i, line in enumerate((lines + ["", "", ""])[:3])]
-        out["color"] = number(spec.get("color"), "Color", 0, self.color_count(base) - 1)
+        out["look"] = self._check_look(spec.get("look"), problems, number)
+        out["color"] = number(spec.get("color"), "Color", 0,
+                              self.color_count(self._body(base["ID"], out["look"])) - 1)
         out["cost"] = number(spec.get("cost"), "Mana cost", 0, 99999999)
         level = spec.get("level")
         out["level"] = "max" if level == "max" else number(level, "Starting level", 1, 10000)
@@ -496,7 +514,6 @@ class Game:
             problems.append("Choose a main evility.")
         elif out["uniqueEvility"] in [e["ID"] for e in out["evility"]]:
             problems.append("The main evility is also in the evility list.")
-        out["look"] = self._check_look(spec.get("look"), problems, number)
         for key in ("portrait", "cutin"):
             out[key] = spec.get(key) is True
         if (out["portrait"] or out["cutin"]) and not _look(out["look"]) and out["color"] >= MAX_PORTRAIT_COLORS:
@@ -508,14 +525,19 @@ class Game:
 
     def _check_look(self, look, problems, number):
         look = look if isinstance(look, dict) else {}
-        out = {"hair": look.get("hair", "own"), "face": look.get("face", "own"),
+        out = {"body": look.get("body", "own"), "hair": look.get("hair", "own"), "face": look.get("face", "own"),
                "size": number(look.get("size", 100), "Size", 25, 400), "colors": {}}
-        for part in ("hair", "face"):
+        for part in looks.PARTS:
             value = out[part]
             if value == "own":
                 continue
-            if type(value) is not int or value in CHARACTER_IDS or value not in self.tables["character"]:
+            try:
+                self._base(value if type(value) is int else None)
+            except CreatorError:
                 problems.append("The character chosen for the %s is not in the game's tables." % part)
+                out[part] = "own"
+            if part == "body" and out[part] != "own" and self._is_monster(self._base(value)) is None:
+                problems.append("That character's model cannot be used as a body.")
                 out[part] = "own"
         colors = look.get("colors", {})
         for part, changes in colors.items() if isinstance(colors, dict) else ():
@@ -550,9 +572,10 @@ class Game:
             self.sources.move_to_end(key)
             return self.sources[key]
 
-    def look(self, base, color, hair, face):
+    def look(self, base, color, look):
         """Combine a model. Raises CreatorError if that cannot be done."""
-        body = self._source(base, color)
+        hair, face = look["hair"], look["face"]
+        body = self._source(self._body(base, look)["ID"], color)
         other = lambda who: self._source(who, self._base(who)["colorID"])
         try:
             return looks.Look(body, body if hair == "own" else other(hair),
@@ -568,17 +591,18 @@ class Game:
             return value if type(value) is int and low <= value <= high else low
         spec = spec if isinstance(spec, dict) else {}
         base = spec.get("base") if type(spec.get("base")) is int else None
-        color = number(spec.get("color"), "", 0, self.color_count(self._base(base)) - 1)
         look = self._check_look(spec.get("look"), problems, number)
         if problems:
             raise CreatorError("\n".join(problems))
-        return self.look(base, color, look["hair"], look["face"]).preview()
+        colors = self.color_count(self._body(base, look))
+        color = number(spec.get("color"), "", 0, colors - 1)
+        return {**self.look(base, color, look).preview(), "colors": colors}
 
     def _build_look(self, spec, ident):
         """(rows, files) of a character with a model of its own."""
-        base = self.tables["character"][spec["base"]]
         look, number = spec["look"], _model_id(ident)
-        shape = self.look(spec["base"], spec["color"], look["hair"], look["face"])
+        base = self._body(spec["base"], look)
+        shape = self.look(spec["base"], spec["color"], look)
         colors = {}
         for index, part in enumerate(looks.PARTS):
             source = shape.sources[index]
@@ -706,7 +730,8 @@ class Game:
         for key in list(NUMBERS) + list(LISTS):
             row[key] = spec[key]
         if _look(spec["look"]):
-            row.update(modelID=_model_id(ident), colorID=0)
+            body = self._body(spec["base"], spec["look"])
+            row.update({key: body[key] for key in BODY_FIELDS}, modelID=_model_id(ident), colorID=0)
         face, first = _slots(wish)
         if spec["portrait"]:
             row["windowFaceID"] = face

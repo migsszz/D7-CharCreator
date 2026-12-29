@@ -193,7 +193,8 @@ HERO = dict(ID=10, enumName="CHARA_HERO", name="Hero", tribalName="Brave", refID
             personal=[0], version=100)
 MAGE = dict(HERO, ID=1011, enumName="CHARA_MAGE", name="Mage", classID=1010, helpID=1010, feature=[3],
             evility=[{"ID": 0, "learnLv": 0}], act=[{"ID": 501, "learnLv": 1}], colorID=2, jobRank=0,
-            charaRank=1, personal=[1010, 1011], uniqueEvilityID=3, modelID=101)
+            charaRank=1, personal=[1010, 1011], uniqueEvilityID=3, modelID=101,
+            height=1.5, normalAttack=7)
 
 INI = ("; settings\r\n[Recruit]\r\n; caf\xe9\r\n1200=10,max\r\n;1210=11,max\r\n\r\n"
        "; next section\r\n[Other]\r\n1910=5\r\n")
@@ -208,7 +209,7 @@ def tables(extra_characters=()):
         "characlass": table([klass(10, [{"ID": 2, "learnLv": 77}]), klass(1010, [{"ID": 2, "learnLv": 50}])]),
         "charahelp": table([help_row(10), help_row(1010)]),
         "model": table([model(100, 4), model(101, 4, "mage")]),
-        "modelinfo": table([modelinfo(100)]),
+        "modelinfo": table([modelinfo(100), modelinfo(101)]),
         "modelsequence": table([i32(100, *[0] * 4, *range(20))]),
         "evility": table([evility(1, "Main"), evility(2, "Boost", "Gain <effect 1 1>%, up to <maxValue 1> (<cond 1 1 1>)."),
                           evility(3, "Magic"), evility(4, "Boss only", enemy=1)]),

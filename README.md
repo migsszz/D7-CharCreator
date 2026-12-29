@@ -3,11 +3,11 @@
 Makes new recruitable characters for **Disgaea 7 Complete** with the Overlord mod (PC).
 
 A new character starts as a copy of one that is already in the game and keeps that character's
-animations and voice. You choose:
+voice. You choose:
 
 - name, title and description
 - the look, with a live 3D preview: any color of the skin, hair, face and outfit, and the size
-- hair and face from another character (experimental)
+- body, hair and face from any other character (experimental)
 - your own portrait and cut-in, from a picture file or straight from the 3D view
 - base stats, aptitudes, masteries, resistances, movement, counter, critical
 - main evility, learned evilities and skills, with the level each is learned at
@@ -17,6 +17,9 @@ animations and voice. You choose:
 
 - Very similar colors share one swatch, so changing pale skin can also change a cream cape. A strong
   shadow can be a swatch of its own.
+- A new body brings its own animations, size and basic attack. Stats, skills, voice and head stay. The skin
+  is matched to the face.
+- A humanoid with a monster body, or the other way round, may have broken weapon moves and skills.
 - "Hair" is everything that moves with the head, so hats, horns and ears come along.
 - Swapped hair moves stiffly with the head. Expressions that the new face does not have do nothing.
 - The preview shows the resting pose. Check a new mix of parts in the game before you build on it.

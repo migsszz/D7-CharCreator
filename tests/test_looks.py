@@ -99,7 +99,7 @@ class Looks(Case):
         return next(s["color"] for s in preview["swatches"] if s["part"] == part and not s["skin"])
 
     def look(self, **changes):
-        return {"hair": "own", "face": "own", "size": 100, "colors": {}, **changes}
+        return {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {}, **changes}
 
     def pictures(self):
         make = lambda kind, value: base64.b64encode(bytes([value, 2, 3, 255]) * (g.IMAGES[kind][0] * g.IMAGES[kind][1])).decode()
@@ -149,6 +149,25 @@ class Looks(Case):
         self.assertEqual(made.shaped_names(), [b"BS_Close", b"Look_Up"])
         self.assertEqual([[struct.unpack("<9f", d)[1] for _, d in s] for s in face.shapes], [[0], [1]])
 
+    def test_body(self):
+        # The mage's body with the hero's head; everything but the body stays the hero's.
+        self.save(look=self.look(body=1011, hair=10, face=10), color=2)
+        row, character = self.row("model", 401200000), self.row("character", 12000)
+        made = Model(archive.unpack((self.files() / row["modelFileName"]).read_bytes())[1])
+        self.assertEqual(made.joint_names, ["Root", "Head_M", "MageHair"])
+        heights = [struct.unpack("<%df" % (m.count * 3), m.streams[0])[1::3] for m in made.meshes]
+        self.assertEqual(heights, [(0, 0, 1, 1, 5, 5, 6, 6), (5, 5, 6, 6)])
+        self.assertEqual([t["fileName"][0] for t in row["textureInfo"]],
+                         ["mage_other_0.nltx", "d7cc_hair_hero_other_0.nltx", "d7cc_face_hero_base_0.nltx"])
+        self.assertEqual((character["height"], character["normalAttack"], character["baseHP"], character["act"][0]["ID"]),
+                         (1.5, 7, 30, 500))
+        self.assertEqual((character["modelID"], character["colorID"]), (401200000, 0))
+        self.assertEqual(self.game.characters()[0]["problems"], [])
+        self.assertEqual(self.game.preview(self.spec(look=self.look(body=1011)))["colors"], 4)
+        # Alone, a new body needs no model file of its own.
+        self.game.save(self.spec(look=self.look(body=1011)), 12000)
+        self.assertEqual(self.row("model", 401200000)["modelFileName"], fake.FOLDER + "mage.nmbm")
+
     def test_pictures(self):
         entry = self.save(images=self.pictures(), portrait=True, cutin=True)
         character = self.row("character", 12000)
@@ -190,6 +209,8 @@ class Looks(Case):
                 ("colors could not be read", {"look": self.look(colors={"hair": {"red": "#000000"}})}, None),
                 ("colors could not be read", {"look": self.look(colors={"tail": {"#0000ff": "#000000"}})}, None),
                 ("chosen for the hair", {"look": self.look(hair=77)}, None),
+                ("chosen for the body", {"look": self.look(body=12000)}, None),
+                ("Color must", {"look": self.look(body=1011), "color": 4}, None),
                 ("Size", {"look": self.look(size=5)}, None)):
             with self.assertRaisesRegex(g.CreatorError, words):
                 self.save(images=images, **changes)
@@ -216,8 +237,9 @@ class Looks(Case):
         self.save()
         path = self.game.mod / g.MANIFEST
         data = json.loads(path.read_text("utf-8"))
-        for key in ("look", "portrait", "cutin"):
+        for key in ("portrait", "cutin"):
             del data["characters"][0]["spec"][key]
+        data["characters"][0]["spec"]["look"] = {"size": 100}
         del data["characters"][0]["files"]
         path.write_text(json.dumps(data), "utf-8")
         entry = self.game.characters()[0]
