@@ -55,6 +55,7 @@ label.field > input, label.field > select { display: block; margin-top: 3px; col
 @media (max-width: 640px) { header { flex-wrap: wrap; padding: 12px 16px; } #folder { flex-basis: 100%; order: 3; } main { padding: 16px 16px 130px; } }
 .look { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .stage-box { position: relative; height: 520px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); overflow: hidden; }
+.stage-box.wide { height: auto; aspect-ratio: 16 / 9; }
 .stage { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 .stage-note { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px; margin: 0; text-align: center; color: var(--soft); background: var(--bg); }
 .look .group { margin-top: 18px; }
@@ -72,3 +73,4 @@ input[type=range] { padding: 0; }
 @media (max-width: 760px) { .look, .pictures { grid-template-columns: minmax(0, 1fr); } .stage-box { height: 400px; } }
 .moves { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 8px; margin-top: 8px; align-items: center; }
 .moves .count { text-align: right; font-variant-numeric: tabular-nums; }
+.away { position: absolute; left: 0; right: 0; bottom: 0; margin: 0; padding: 10px; text-align: center; font-size: 13px; color: var(--soft); pointer-events: none; }

@@ -224,6 +224,9 @@ def _act(r):
     out = {"ID": r.i32(), "enumName": r.text()}
     r.i32()  # the skill this one is a variant of
     out["name"], out["help"] = r.loc(), r.loc()
+    # The scripts that play the skill, each with the function "main". "_omit" is the short version.
+    names = re.findall(rb"([A-Za-z0-9_/]+)\0\x05\0\0\0main\0", r.data[r.pos:])
+    out["scripts"] = [n.decode() for n in names if not n.lower().endswith(b"_omit")]
     return out
 
 

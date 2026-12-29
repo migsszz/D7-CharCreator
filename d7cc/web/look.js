@@ -124,12 +124,13 @@ const angles = ([x, y, z]) => {  // around x, then y, then z
 // The skeleton of a model. pose() gives one matrix per joint that moves the vertices.
 class Skeleton {
   constructor(data) {
-    Object.assign(this, { parents: data.parents, joints: data.joints, head: data.head });
+    Object.assign(this, { parents: data.parents, joints: data.joints, head: data.head, root: data.root });
     this.rest = floats(data.rest);
     const binds = floats(data.binds);
     this.binds = data.joints.map(j => j < 0 ? null : binds.subarray(j * 16, j * 16 + 16));
     this.count = binds.length / 16;
     this.setMove(null);
+    this.home = this.worlds(0)[this.root];
   }
 
   setMove(move) {
@@ -146,10 +147,22 @@ class Skeleton {
     this.faces = move.faces.map(([shape, count]) => ({ shape, keys: strengths.subarray(at, at += count) }));
   }
 
+  // How far the body has moved away from its resting place.
+  moved(frame) {
+    const spot = this.worlds(frame)[this.root], home = this.home;
+    return spot ? [0, 1, 2].map(i => spot[12 + i] - home[12 + i]) : [0, 0, 0];
+  }
+
   strengths(frame) { return this.move ? this.faces.map(f => [f.shape, f.keys[f.keys.length > 1 ? frame : 0]]) : []; }
 
   pose(frame) {
-    const out = new Float32Array(this.count * 16), world = [];
+    const out = new Float32Array(this.count * 16), world = this.worlds(frame);
+    this.joints.forEach((joint, n) => { if (joint >= 0) out.set(multiply(world[n], this.binds[n]), joint * 16); });
+    return out;
+  }
+
+  worlds(frame) {
+    const world = [];
     this.parents.forEach((parent, n) => {
       const r = this.rest.subarray(n * 14, n * 14 + 14);
       const [size, turn, place] = this.tracks[n].map(k => k && (k.length > 3 ? k.subarray(frame * 3, frame * 3 + 3) : k));
@@ -159,9 +172,8 @@ class Skeleton {
         2 * (x * y - z * w) * b, (1 - 2 * (x * x + z * z)) * b, 2 * (y * z + x * w) * b, 0,
         2 * (x * z + y * w) * c, 2 * (y * z - x * w) * c, (1 - 2 * (x * x + y * y)) * c, 0, px, py, pz, 1];
       world[n] = parent < 0 ? own : multiply(world[parent], own);
-      if (this.joints[n] >= 0) out.set(multiply(world[n], this.binds[n]), this.joints[n] * 16);
     });
-    return out;
+    return world;
   }
 }
 
@@ -193,6 +205,7 @@ class Viewer {
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
     this.model = null;
+    this.camera = null; this.sceneCamera = true; this.along = [0, 0, 0]; this.frame = 0;
     this.textures = [];
     this.turn = 0.35; this.tilt = 0.05; this.zoom = 1; this.center = [0, 0, 0]; this.reach = 1;
     this.listen();
@@ -258,6 +271,7 @@ class Viewer {
     this.shapes = model.shapes.map(s => ({ spots: new Uint32Array(fromBase64(s.spots).buffer), moves: floats(s.moves) }));
     this.skeleton = new Skeleton(model.skeleton);
     this.matrices = null;
+    this.camera = null; this.along = [0, 0, 0];
     this.shaped = "[]";
     const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
     for (let i = 0; i < spots.length; i++) { const k = i % 3; low[k] = Math.min(low[k], spots[i]); high[k] = Math.max(high[k], spots[i]); }
@@ -275,6 +289,8 @@ class Viewer {
   // A move from the server, or null for the resting pose.
   setMove(move) {
     this.skeleton.setMove(move);
+    const camera = move && move.camera;
+    this.camera = camera ? { turns: floats(camera.turns), places: floats(camera.places), heights: floats(camera.heights) } : null;
     this.showFrame(move ? move.first : 0);
   }
 
@@ -292,6 +308,9 @@ class Viewer {
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, spots);
     }
     this.matrices = skeleton.move && skeleton.count ? skeleton.pose(frame) : null;
+    this.frame = frame;
+    // Skill scenes go far away from the start, so the view goes along.
+    this.along = skeleton.move && skeleton.move.scene ? skeleton.moved(frame) : [0, 0, 0];
     if (this.matrices) {
       gl.activeTexture(gl.TEXTURE1);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 4, skeleton.count, 0, gl.RGBA, gl.FLOAT, this.matrices);
@@ -340,7 +359,7 @@ class Viewer {
     if (kind === "face" && this.head) {
       const up = [this.head[0], this.head[1] + (high[1] - this.head[1]) * .3, this.head[2]];
       const m = this.matrices && this.matrices.subarray(this.skeleton.head * 16);
-      this.center = m ? [0, 1, 2].map(k => m[k] * up[0] + m[k + 4] * up[1] + m[k + 8] * up[2] + m[k + 12]) : up;
+      this.center = m ? [0, 1, 2].map(k => m[k] * up[0] + m[k + 4] * up[1] + m[k + 8] * up[2] + m[k + 12] - this.along[k]) : up;
       this.zoom = this.reach / (Math.max(high[1] - this.head[1], tall * .12) * .75);
     }
     this.draw();
@@ -356,14 +375,34 @@ class Viewer {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!this.model) return;
-    const lens = 4, half = this.reach / this.zoom, away = half * lens, near = away * .02 + .001, far = away + this.reach * 8;
+    let lens = 4, half = this.reach / this.zoom, rotate, view;
+    const away = half * lens;
+    let near = away * .02 + .001, far = away + this.reach * 8;
     const cy = Math.cos(this.turn), sy = Math.sin(this.turn), cx = Math.cos(this.tilt), sx = Math.sin(this.tilt);
     // Turn around the up axis, tilt, then step back.
-    const rotate = [cy, sx * sy, -cx * sy, 0, 0, cx, sx, 0, sy, -sx * cy, cx * cy, 0, 0, 0, 0, 1];
-    const move = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...this.center.map(c => -c), 1];
-    const view = multiply([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -away, 1], multiply(rotate, move));
+    rotate = [cy, sx * sy, -cx * sy, 0, 0, cx, sx, 0, sy, -sx * cy, cx * cy, 0, 0, 0, 0, 1];
+    const move = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...this.center.map((c, i) => -c - this.along[i]), 1];
+    view = multiply([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -away, 1], multiply(rotate, move));
+    if (this.camera && this.sceneCamera) {
+      const { turns, places, heights } = this.camera, at = (keys, size) => keys.length > size ? this.frame * size : 0;
+      const p = places.subarray(at(places, 3)), s = at(turns, 3);
+      const [x, y, z, r] = angles(turns.subarray(s, s + 3));
+      // The camera looks along its own -z. Its axes become the rows of the view.
+      const axes = [[1 - 2 * (y * y + z * z), 2 * (x * y + z * r), 2 * (x * z - y * r)],
+        [2 * (x * y - z * r), 1 - 2 * (x * x + z * z), 2 * (y * z + x * r)],
+        [2 * (x * z + y * r), 2 * (y * z - x * r), 1 - 2 * (x * x + y * y)]];
+      const back = axes.map(a => -(a[0] * p[0] + a[1] * p[1] + a[2] * p[2]));
+      rotate = [axes[0][0], axes[1][0], axes[2][0], 0, axes[0][1], axes[1][1], axes[2][1], 0, axes[0][2], axes[1][2], axes[2][2], 0, 0, 0, 0, 1];
+      view = [...rotate.slice(0, 12), ...back, 1];
+      lens = 1 / Math.tan(heights[at(heights, 1)] * Math.PI / 360);
+      const home = this.skeleton.home, body = [0, 1, 2].map(i => (home ? home[12 + i] : 0) + this.along[i] - p[i]);
+      half = Math.hypot(...body) / lens;
+      near = .05; far = 1000;
+    }
     const lensing = [lens * h / w, 0, 0, 0, 0, lens, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0];
-    gl.uniformMatrix4fv(this.at.camera, false, multiply(lensing, view));
+    const whole = multiply(lensing, view);
+    this.inShot = this.camera && this.sceneCamera ? this.sees(whole) : true;
+    gl.uniformMatrix4fv(this.at.camera, false, whole);
     gl.uniform1i(this.at.posed, this.matrices ? 1 : 0);
     // The light stays at the viewer's upper left.
     const light = [-.4, .5, .77];
@@ -378,6 +417,15 @@ class Viewer {
         gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, part.start * 4);
       }
     }
+  }
+
+  // Whether any joint of the character is inside the picture.
+  sees(m) {
+    return this.skeleton.worlds(this.frame).some((w, n) => {
+      if (this.skeleton.joints[n] < 0) return false;
+      const [x, y, depth] = [0, 1, 3].map(k => m[k] * w[12] + m[k + 4] * w[13] + m[k + 8] * w[14] + m[k + 12]);
+      return depth > .05 && Math.abs(x) < depth && Math.abs(y) < depth;
+    });
   }
 
   // The current view as a canvas with a clear background.

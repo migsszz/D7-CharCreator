@@ -8,6 +8,7 @@ voice. You choose:
 - name, title and description
 - the look, with a live 3D preview: any color of the skin, hair, face and outfit, and the size
 - animations in the preview: idle, walk, attacks and more, with a timeline
+- the scenes of your character's special skills, with the camera of the game or your own
 - body, hair and face from any other character (experimental)
 - your own portrait and cut-in, from a picture file or straight from the 3D view, in any pose
 - base stats, aptitudes, masteries, resistances, movement, counter, critical
@@ -25,7 +26,11 @@ voice. You choose:
 - Swapped hair moves stiffly with the head. Expressions that the new face does not have do nothing.
 - Animations play without weapons, effects, camera moves and any physics the game adds. A move that looks
   right here still has to be checked in the game.
-- Hand poses for holding weapons and special skill scenes are not in the list of moves.
+- Skill scenes show the character and the camera, not the effects, props or background. In some shots the
+  character is out of view. Small camera corrections made by a skill's script are left out.
+- Skills that play on the map, like most magic, have no scene of their own.
+- A scene made for another character only moves the joints that both have.
+- Hand poses for holding weapons are not in the list of moves.
 - A character with a changed look has one color set. "Change Colors" in the game has nothing to offer.
 - New models cannot be made from scratch or imported.
 
@@ -69,7 +74,7 @@ Python standard library only.
 - `d7cc/tables.py` reads the merged tables in `mods/_generated/data/database`
 - `d7cc/game.py` finds the game, checks a character and writes the files
 - `d7cc/archive.py`, `d7cc/texture.py` and `d7cc/model.py` read and write the game's file formats
-- `d7cc/motion.py` reads the animations
+- `d7cc/motion.py` reads the animations and finds the scenes of skills
 - `d7cc/looks.py` splits models into parts, finds their colors and combines them
 - `d7cc/server.py` and `d7cc/web/` are the local page
 

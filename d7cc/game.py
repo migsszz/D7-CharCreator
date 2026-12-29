@@ -293,6 +293,7 @@ class Game:
                 raise CreatorError(str(error)) from None
         self.assets = Assets(self.folder, self._mods(), skip=(MOD,))
         self.sources = OrderedDict()
+        self.scenes = None
 
     def _mods(self):
         """Mods that are switched on, in loading order. Without a list the loader loads all."""
@@ -592,20 +593,65 @@ class Game:
         except AssetError as error:
             return [], "The animations of this body cannot be shown: %s." % str(error).rstrip(".")
 
+    def _scenes(self, body, skill):
+        """(model rows of the scenes of a skill for this body, whether they were only guessed)."""
+        row = self.tables["act"].get(skill)
+        if not row:
+            return [], False
+        if self.scenes is None:
+            self.scenes = [m for m in self.tables["model"].values() if m["enumName"].startswith("MODEL_ANIME_ACT")]
+        info = self.tables["modelinfo"].get(body["modelID"])
+        for script in row["scripts"]:
+            try:
+                rows, guessed = motion.read_scenes(self.assets, script, self.scenes)
+            except AssetError:
+                continue
+            rows = [r for r in motion.fitting(rows, info["modelType"] if info else 0)
+                    if self.assets.has(r["animeFileName"])]
+            if rows:
+                return rows, guessed
+        return [], False
+
+    def skills(self, spec, wanted):
+        """For the list of moves: the skills with their scenes. Those without one have no id."""
+        base, look, _, _ = self._shown(spec)
+        body, out = self._body(base, look), []
+        for skill in dict.fromkeys(s for s in wanted[:200] if type(s) is int) if isinstance(wanted, list) else ():
+            if skill not in self.tables["act"]:
+                continue
+            name = tables.clean(self.tables["act"][skill]["name"]["en"]) or "Skill %d" % skill
+            rows, guessed = self._scenes(body, skill)
+            for part in range(max(1, len(rows))):
+                out.append({"id": "%d.%d" % (skill, part) if rows else None, "guessed": guessed,
+                            "name": name + (" (part %d)" % (part + 1) if len(rows) > 1 else "")})
+        return out
+
     def move(self, spec, ident):
         """The keys of one move for the body of a spec."""
         base, look, color, _ = self._shown(spec)
         body = self._body(base, look)
-        move = next((m for m in self._moves(body)[0] if m["id"] == ident), None)
+        scene = isinstance(ident, str)
+        if scene:
+            skill, _, part = ident.partition(".")
+            found = self._scenes(body, int(skill))[0] if re.fullmatch(r"\d{1,9}\.\d{1,3}", ident) else []
+            if not found or int(part) >= len(found):
+                raise CreatorError("This skill has no scene of its own.")
+            row = found[int(part)]
+            move = {"name": tables.clean(self.tables["act"][int(skill)]["name"]["en"]), "first": 0,
+                    "file": row["animeFileName"]}
+        else:
+            move = next((m for m in self._moves(body)[0] if m["id"] == ident), None)
         if not move:
             raise CreatorError("This body does not have that move.")
         model = self._source(body["ID"], color).model
         try:
-            data = motion.read_move(unpack(self.assets.read(move["file"]))[1], [n[0] for n in model.nodes],
+            data = motion.read_move(unpack(self.assets.read(move["file"]))[1], motion.paths(model.nodes),
                                     [n.decode("utf-8", "replace") for n in model.shaped_names()])
         except AssetError as error:
             raise CreatorError("The move %s cannot be shown: %s." % (move["name"], str(error).rstrip("."))) from None
-        return {**data, "first": move["first"] if move["first"] < data["frames"] else 0}
+        if scene and not any(model.nodes[node][2] >= 0 for node, _, _ in data["tracks"]):
+            raise CreatorError("The scene of %s only has effects. The character plays a normal move." % move["name"])
+        return {**data, "scene": scene, "first": move["first"] if move["first"] < data["frames"] else 0}
 
     def preview(self, spec):
         """The model for the page, from the parts of a spec that decide its shape."""

@@ -1,4 +1,4 @@
-"""Animations: which moves a model has (NMBS files) and their keys (NMBA files).
+"""Animations: the moves of a model (NMBS files), its skill scenes, and their keys (NMBA files).
 
 Both start with a 32 byte header like models do.
 NMBS: rows of move number, first frame, file name.
@@ -6,6 +6,7 @@ NMBA: chunks like in models.
   TIME  the frames: 5 floats (the last is the frames per second), then their number
   TRSA  per node of the skeleton a list of tracks: 14 scale, 15 rotation, 16 place
   BLSA  per face shape one track with its strength
+  CAMA  the camera of a skill scene: its height of view in degrees, and more
 A track has one key, or one per frame. Rotations are angles around x, then y, then z,
 on top of the direction the joint has in the skeleton.
 """
@@ -14,7 +15,7 @@ import posixpath
 import re
 import struct
 
-from .archive import DAMAGE, AssetError, unpack
+from .archive import DAMAGE, MAGIC, AssetError, unpack
 
 CHANNELS = {14: 0, 15: 1, 16: 2}
 MAX_FRAMES = 20000
@@ -75,12 +76,78 @@ def moves(assets, row, sequence):
     return out
 
 
+def read_scenes(assets, script, rows):
+    """The skill scenes that a script plays: ([model row], whether they were only guessed).
+
+    rows: the model rows of all scenes. Scripts are text or compiled; both contain the
+    names. Without a script that can be read, a scene with the name of the script is taken.
+    """
+    names = {row["enumName"]: row for row in reversed(rows)}
+    numbers = {str(row["id"]).encode(): row for row in rows}
+    for end in (".lua", ".lub"):
+        path = "data/script/%s%s" % (script, end)
+        if not assets.has(path):
+            continue
+        text = assets.read(path)
+        if MAGIC in text[:0x220]:
+            text = unpack(text)[1]
+        if not text.startswith(b"\x1bLua"):
+            text = re.sub(rb"--[^\r\n]*", b"", text)
+        own = dict(re.findall(rb"\blocal\s+(\w+)\s*=\s*(\d+)", text))
+        found = []
+        for name in re.findall(rb"MODEL_ANIME_ACT\w+", text):
+            row = numbers.get(own[name]) if name in own else names.get(name.decode("ascii", "replace"))
+            if row and row not in found:
+                found.append(row)
+        if found or not text.startswith(b"\x1bLua"):
+            return found, False
+    plain = lambda name: name.upper().replace("_", "")
+    start = plain("MODEL_ANIME_" + script.rsplit("/", 1)[-1])
+    if not start[-2:].isdigit():
+        return [], True
+    return [row for name, row in names.items() if re.match(start + r"\d\d", plain(name))], True
+
+
+def fitting(rows, kind):
+    """Weapon skills have a scene per body type: ..._1 to ..._4. Keep the one for this type."""
+    groups = {}
+    for row in rows:
+        name = re.fullmatch(r"(.*)_([1-9])", row["enumName"])
+        groups.setdefault(name[1] if name else row["enumName"], []).append((name and int(name[2]), row))
+    return [next((row for number, row in group if number == kind), group[0][1]) for group in groups.values()]
+
+
+def paths(nodes):
+    """The full path of every node of a model."""
+    out = []
+    for name, parent, *_ in nodes:
+        out.append(out[parent] + "|" + name if parent >= 0 else name)
+    return out
+
+
 def read_move(data, nodes, shapes):
-    """The keys for the page. nodes and shapes: names in the order of the model."""
+    """The keys for the page. nodes: paths, shapes: names, both in the order of the model."""
     try:
         return _read_move(data, nodes, shapes)
     except DAMAGE:
         raise AssetError(UNKNOWN) from None
+
+
+def _read_fov(d, frames):
+    """(name, heights of view) of the camera, if it has no node above it."""
+    if not d:
+        return None
+    name, spot = _text(d, 28 + struct.unpack_from("<I", d, 32)[0]), 40
+    while True:
+        step, channel, count = struct.unpack_from("<I2H", d, spot)
+        length = 12 + 8 * count
+        if count not in (1, frames) or spot + length > len(d) or (step and step < length):
+            raise AssetError(UNKNOWN)
+        if channel == 0:
+            return name, b"".join(d[k + 4:k + 8] for k in range(spot + 12, spot + length, 8))
+        if not step:
+            return None
+        spot += step
 
 
 def _read_move(data, nodes, shapes):
@@ -101,11 +168,28 @@ def _read_move(data, nodes, shapes):
     head = struct.unpack_from("<7I", d)
     if not 0 < rate <= 1000 or not 0 < frames <= MAX_FRAMES or head[1] != 28 or head[3:5] != (3, 32):
         raise AssetError(UNKNOWN)
-    places = {name: n for n, name in reversed(list(enumerate(nodes)))}
+    # A scene can contain copies of the character, so the path counts first.
+    exact = {path: n for n, path in enumerate(nodes)}
+    loose = {path.rsplit("|", 1)[-1]: n for n, path in reversed(list(enumerate(nodes)))}
+    fov = _read_fov(chunks.get(b"CAMA", b""), frames)
+    camera = {}
+    known, at = set(), 28
+    for _ in range(head[5]):  # which nodes have their exact path in the file
+        known.add(exact.get(_text(d, at + struct.unpack_from("<I", d, at + 20)[0])))
+        size = struct.unpack_from("<I", d, at + 28)[0]
+        if size < 32:  # 0 marks the last one
+            break
+        at += size
     tracks, keys, at, total = [], [], 28, 0
     for _ in range(head[5]):
         name, size = struct.unpack_from("<I", d, at + 16)[0], struct.unpack_from("<I", d, at + 28)[0]
-        node, spot, end = places.get(_text(d, at + name)), at + 32, at + size if size else len(d)
+        spot, end = at + 32, at + size if size else len(d)
+        path = _text(d, at + struct.unpack_from("<I", d, at + 20)[0])
+        node = exact.get(path)
+        if node is None and not path.startswith("Effect_Group|"):
+            node = loose.get(_text(d, at + name))
+            node = None if node in known else node
+            known.add(node)
         if end < spot or end > len(d):
             raise AssetError(UNKNOWN)
         while True:
@@ -113,6 +197,8 @@ def _read_move(data, nodes, shapes):
             length = 12 + 20 * count
             if count not in (1, frames) or spot + length > end or (step and step < length):
                 raise AssetError(UNKNOWN)
+            if fov and path == fov[0] and channel in CHANNELS:
+                camera[channel] = b"".join(d[k + 4:k + 16] for k in range(spot + 12, spot + length, 20))
             if node is not None and channel in CHANNELS:
                 tracks.append([node, CHANNELS[channel], count])
                 keys.extend(d[k + 4:k + 16] for k in range(spot + 12, spot + length, 20))
@@ -138,5 +224,8 @@ def _read_move(data, nodes, shapes):
                 strengths.extend(d[k + 4:k + 8] for k in range(at + 16, at + length, 8))
             at += length
     pack = lambda parts: base64.b64encode(b"".join(parts)).decode("ascii")
+    view = None
+    if fov and 15 in camera and 16 in camera:
+        view = {"turns": pack([camera[15]]), "places": pack([camera[16]]), "heights": pack([fov[1]])}
     return {"frames": frames, "rate": rate, "tracks": tracks, "keys": pack(keys),
-            "faces": faces, "strengths": pack(strengths)}
+            "faces": faces, "strengths": pack(strengths), "camera": view}

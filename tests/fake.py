@@ -136,8 +136,8 @@ def nmbs(rows):
     return b"NMBS" + bytes(28) + head + records + strings
 
 
-def nmba(tracks, faces=(), frames=3):
-    """tracks: node -> {channel: [(x, y, z)]}. faces: (shape, [strength])."""
+def nmba(tracks, faces=(), frames=3, camera=None):
+    """tracks: node path -> {channel: [(x, y, z)]}. faces: (shape, [strength]). camera: [height of view]."""
     records = b""
     for n, (node, channels) in enumerate(tracks.items()):
         body = b""
@@ -145,7 +145,8 @@ def nmba(tracks, faces=(), frames=3):
             size = 12 + 20 * len(keys)
             body += struct.pack("<I2HI", size if k < len(channels) - 1 else 0, channel, len(keys), 0)
             body += b"".join(struct.pack("<I4f", 2, *key, 1) for key in keys)
-        records += struct.pack("<8I", n, 0, 0, 0, 32 + len(body), 0, n,
+        short = 32 + len(body) + node.rfind("|") + 1
+        records += struct.pack("<8I", n, 0, 0, 0, short, 32 + len(body), n,
                                32 + len(body) + len(node) + 1 if n < len(tracks) - 1 else 0) \
             + body + node.encode() + b"\0"
     out = chunk(b"TIME", struct.pack("<5f4I", 0, frames - 1, 0, frames - 1, 60, frames, 0, 0, 0)
@@ -157,6 +158,9 @@ def nmba(tracks, faces=(), frames=3):
         strings += name.encode() + b"\0"
     if faces:
         out += chunk(b"BLSA", struct.pack("<7I", 0, 28, 1, 1, len(shapes), 16, len(faces)) + shapes + strings)
+    if camera:
+        track = struct.pack("<I2HI", 0, 0, len(camera), 0) + b"".join(struct.pack("<If", 2, v) for v in camera)
+        out += chunk(b"CAMA", struct.pack("<7I3I", 0, 28, 1, 1, 12, 1, 12, 0, 12 + len(track), 0) + track + b"Camera01\0")
     return b"NMA\0" + bytes(28) + out + chunk(b"EOFC", b"") + bytes(96)
 
 
@@ -192,6 +196,16 @@ def assets():
                                                     (40000, 0, "./Move/walk.nmba"), (50800, 0, "./Move/ANM_01_050800_PointA.nmba")])),
                 FOLDER + "Move/ANM_01_000000_Stand.nmba": wrapped(walk[:-168]), FOLDER + "Move/walk.nmba": wrapped(walk),
                 FOLDER + "Move/ANM_01_050800_PointA.nmba": wrapped(walk)})
+    # A scene with a copy of the character. The copy must not move the character.
+    turn = {15: [(0, .5, 0)], 16: [(0, 0, 5), (0, 0, 6), (0, 0, 7)]}
+    act_scene = nmba({"Camera01": turn, "Effect_Group|Root|Head_M": {15: [(9, 9, 9)]}, "Root|Head_M": {15: [(1, 0, 0)]},
+                      "Effect_Group|Hair1": {15: [(8, 8, 8)]}, "Root": {16: [(0, 0, 1), (0, 0, 2), (0, 0, 3)]}},
+                     [("BS_Close", [1])], camera=[30, 40, 50])
+    out.update({"data/act/%s.nmba" % n: wrapped(act_scene) for n in ("HERO_0101", "SWORD_0101_1", "SWORD_0101_2")})
+    out["data/act/FIRE_0301.nmba"] = wrapped(nmba({"Effect_Group|Root": {15: [(1, 0, 0)]}}))
+    out["data/script/act_hero_01.lua"] = (b"-- not MODEL_ANIME_ACT_FIRE_0301\nlocal MODEL_ANIME_ACT_HERO_0101 = 901\n"
+                                          b"ModelReady(MODEL_ANIME_ACT_HERO_0101)")
+    out["data/script/act_sword_01.lub"] = b"\x1bLua\x51\x04\x1dMODEL_ANIME_ACT_SWORD_0101_1\0\x04\x1dMODEL_ANIME_ACT_SWORD_0101_2\0"
     for name, coat, hair in (("hero", RED, BLUE), ("mage", BLUE, RED)):
         for n in range(4):
             out[FOLDER + "%s_other_%d.nltx" % (name, n)] = paint(coat, hair)
@@ -225,8 +239,15 @@ def evility(ident, name, help_text="", enemy=0, value=25):
             + i32(0, 0, 0) + i32(1) + effect + i32(0, 0, 0))
 
 
-def act(ident, name):
-    return i32(ident) + text("ACT") + i32(0) + loc(name) + loc("Hits <b>hard</b>") + i32(1, 2, 3)
+def act(ident, name, *scripts):
+    return (i32(ident) + text("ACT") + i32(0) + loc(name) + loc("Hits <b>hard</b>") + i32(1, 2, len(scripts))
+            + b"".join(text(s) + text("main") for s in scripts) + i32(3))
+
+
+def scene(ident, name):
+    """A model row for a skill scene."""
+    return (i32(ident) + text("MODEL_ANIME_ACT_" + name) + text("") + text("data/act/%s.nmbm" % name)
+            + text("data/act/%s.nmba" % name) + i32(1, 100, 0) + i32(0) + i32(0) + i32(0) + i32(*[0] * 28))
 
 
 HERO = dict(ID=10, enumName="CHARA_HERO", name="Hero", tribalName="Brave", refID=1, classID=10,
@@ -251,12 +272,14 @@ def tables(extra_characters=()):
         "character": table([fields(t.CHARACTER, c) for c in (HERO, MAGE) + tuple(extra_characters)]),
         "characlass": table([klass(10, [{"ID": 2, "learnLv": 77}]), klass(1010, [{"ID": 2, "learnLv": 50}])]),
         "charahelp": table([help_row(10), help_row(1010)]),
-        "model": table([model(100, 4), model(101, 4, "mage")]),
+        "model": table([model(100, 4), model(101, 4, "mage"), scene(900, "HERO_0101"), scene(901, "HERO_0101"),
+                        scene(902, "SWORD_0101_1"), scene(903, "SWORD_0101_2"), scene(904, "FIRE_0301")]),
         "modelinfo": table([modelinfo(100), modelinfo(101)]),
         "modelsequence": table([i32(100, *[0] * 4, 0, 105, 10000, *[0] * 17)]),
         "evility": table([evility(1, "Main"), evility(2, "Boost", "Gain <effect 1 1>%, up to <maxValue 1> (<cond 1 1 1>)."),
                           evility(3, "Magic"), evility(4, "Boss only", enemy=1)]),
-        "act": table([act(500, "Slash"), act(501, "Fire"), act(502, "Unused")]),
+        "act": table([act(500, "Slash", "act_hero_01", "act_hero_01_omit"), act(501, "Fire", "act_fire_03"),
+                      act(502, "Unused", "act_sword_01")]),
         "wish": table([i32(1200) + text("W") + loc("Recruit") + i32(1)]),
     }
 

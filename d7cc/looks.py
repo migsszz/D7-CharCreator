@@ -560,7 +560,8 @@ class Look:
         skeleton = {"parents": [n[1] for n in model.nodes], "joints": [n[2] for n in model.nodes],
                     "rest": pack(b"".join(struct.pack("<14f", *n[3]) for n in model.nodes)),
                     "binds": pack(b"".join(binds)),
-                    "head": model.joints[HEAD][0] if model.head else -1}
+                    "head": model.joints[HEAD][0] if model.head else -1,
+                    "root": next((n for n, node in enumerate(model.nodes) if node[2] >= 0), -1)}
         head = None
         if model.head:
             head = _invert(model.joints[HEAD][2])[12:15]

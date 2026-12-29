@@ -4,7 +4,7 @@ import random
 import struct
 import unittest
 
-from d7cc import archive, game as g, looks, texture
+from d7cc import archive, game as g, looks, motion, texture
 from d7cc.archive import AssetError
 from d7cc.model import Model
 from tests import fake
@@ -182,13 +182,40 @@ class Looks(Case):
         self.assertEqual(struct.unpack("<3f", base64.b64decode(move["strengths"])), (0, .5, 1))
         with self.assertRaisesRegex(g.CreatorError, "Stand cannot be shown"):
             self.game.move(self.spec(), 0)
-        for ident in (20000, 40000, None, "x"):
+        for ident in (20000, 40000, None):
             with self.assertRaisesRegex(g.CreatorError, "does not have that move"):
                 self.game.move(self.spec(), ident)
         # The mage has no list of moves. Everything else still works.
         other = self.game.preview(self.spec(look=self.look(body=1011)))
         self.assertEqual(other["moves"], [])
         self.assertIn("cannot be shown", other["movesNote"])
+
+    def test_skills(self):
+        self.assertEqual(self.game.skills(self.spec(), [500, 501, 502, 500, 77, "x"]), [
+            {"id": "500.0", "name": "Slash", "guessed": False}, {"id": "501.0", "name": "Fire", "guessed": True},
+            {"id": "502.0", "name": "Unused", "guessed": False}])
+        self.assertEqual(self.game.skills(self.spec(), None), [])
+        body = self.game._base(10)
+        ids = lambda skill: [row["id"] for row in self.game._scenes(body, skill)[0]]
+        self.assertEqual((ids(500), ids(502)), ([901], [903]))  # the number in the script, the body type
+        move = self.game.move(self.spec(), "500.0")
+        self.assertEqual((move["scene"], move["frames"], move["faces"]), (True, 3, [[0, 1]]))
+        self.assertEqual(move["tracks"], [[1, 1, 1], [0, 2, 3]])
+        read = lambda text: struct.unpack("<%df" % (len(base64.b64decode(text)) // 4), base64.b64decode(text))
+        self.assertEqual(read(move["keys"]), (1, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 3))
+        self.assertEqual({k: read(v) for k, v in move["camera"].items()},
+                         {"turns": (0, .5, 0), "places": (0, 0, 5, 0, 0, 6, 0, 0, 7), "heights": (30, 40, 50)})
+        # A damaged number of nodes is an error, not an endless loop.
+        broken = bytearray(fake.nmba({"Root": {15: [(0, 0, 0)]}}))
+        struct.pack_into("<I", broken, broken.find(b"TRSA") + 32 + 20, 0xFFFFFFFF)
+        with self.assertRaises(AssetError):
+            motion.read_move(bytes(broken), ["Root"], [])
+        with self.assertRaisesRegex(g.CreatorError, "only has effects"):
+            self.game.move(self.spec(), "501.0")
+        for ident in ("500.1", "77.0", "x", "500", "500.0.0", ""):
+            with self.assertRaisesRegex(g.CreatorError, "no scene of its own"):
+                self.game.move(self.spec(), ident)
+        self.assertIsNone(self.game.move(self.spec(), 10000)["camera"])
 
     def test_pictures(self):
         entry = self.save(images=self.pictures(), portrait=True, cutin=True)

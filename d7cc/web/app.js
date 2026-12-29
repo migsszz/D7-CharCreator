@@ -186,13 +186,14 @@ function lookSection(spec, colors, touch) {
   // ---- animations
   const cache = new Map();
   let wanted = null, move = null, time = 0, playing = false, last = 0, ticket = 0;
-  const pick = el("select", { "aria-label": "Move", onchange: e => { wanted = e.target.value === "" ? null : Number(e.target.value); showMove(true); } });
+  const pick = el("select", { "aria-label": "Move", onchange: e => { wanted = e.target.value || null; showMove(true); } });
   const playButton = el("button", { type: "button", className: "quiet play", disabled: true, onclick: () => play(!playing) }, "Play");
   const bar = el("input", { type: "range", min: 0, max: 0, step: 1, value: 0, disabled: true, "aria-label": "Frame",
     oninput: e => { play(false); time = Number(e.target.value); viewer.showFrame(time); label(); } });
   const count = el("span", { className: "soft count" });
   const label = () => {
     bar.value = Math.floor(time);
+    away.hidden = !move || viewer.inShot;
     count.textContent = move ? `${Math.floor(time) + 1} / ${move.frames}` : "";
   };
   const tick = now => {
@@ -216,7 +217,7 @@ function lookSection(spec, colors, touch) {
     if (wanted !== null) {
       next = cache.get(body);
       try {
-        if (!next) cache.set(body, next = await api("/api/move", { spec: { base: spec.base, color: spec.color, look }, move: wanted }));
+        if (!next) cache.set(body, next = await api("/api/move", { spec: { base: spec.base, color: spec.color, look }, move: /^\d+$/.test(wanted) ? Number(wanted) : wanted }));
       } catch (error) {
         if (turn !== ticket) return;
         say(error.message, true);
@@ -226,26 +227,55 @@ function lookSection(spec, colors, touch) {
       if (cache.size > 12) cache.delete(cache.keys().next().value);
     }
     move = next;
-    pick.value = wanted === null ? "" : String(wanted);
+    pick.value = wanted || "";
     time = !move ? 0 : keep !== null && keep < move.frames ? keep : move.first;
     bar.max = move ? move.frames - 1 : 0;
     bar.disabled = playButton.disabled = !move;
     viewer.setMove(move);
+    drawCamera();
     viewer.showFrame(Math.floor(time));
     label();
     play(run);
   };
+  const camera = el("input", { type: "checkbox", checked: true, onchange: () => { drawCamera(); viewer.draw(); label(); } });
+  const away = el("p", { className: "away", hidden: true }, "The character is not in this shot. The game shows effects here.");
+  const cameraLine = el("label", { className: "soft", hidden: true }, camera, " Use the skill's camera (untick to look around yourself)");
+  const drawCamera = () => {
+    const has = Boolean(move && move.camera);
+    cameraLine.hidden = !has;
+    viewer.sceneCamera = camera.checked;
+    stage.classList.toggle("wide", has && camera.checked);
+  };
+  const stage = el("div", { className: "stage-box" }, canvas, away, note);
   const moveNote = el("p", { className: "soft", hidden: true });
+  let skills = [], listing = 0;
+  // The skills of the character. Called again when they change.
+  const drawSkills = async () => {
+    const turn = ++listing;
+    try {
+      const list = await api("/api/skills", { spec: { base: spec.base, color: spec.color, look }, skills: spec.act.map(s => s.ID) });
+      if (turn !== listing || !model) return;
+      skills = list;
+    } catch { if (turn !== listing || !model) return; skills = []; }
+    drawList();
+  };
   // After a new model: the same move again if this body has it.
-  const drawMoves = () => {
+  const drawMoves = async () => {
+    await drawSkills();
+    if (!canvas.isConnected) return;
+    if (!model.moves.some(m => String(m.id) === wanted) && !skills.some(s => s.id === wanted)) wanted = null;
+    await showMove(false);
+  };
+  const drawList = () => {
     const option = m => el("option", { value: m.id }, `${m.name} (${m.id})`);
     const group = (title, items) => items.length ? [el("optgroup", { label: title }, ...items.map(option))] : [];
     pick.replaceChildren(el("option", { value: "" }, "Resting pose"),
+      ...(skills.length ? [el("optgroup", { label: "Skills" }, ...skills.map(s => el("option", { value: s.id || "", disabled: !s.id },
+        s.name + (!s.id ? " (no scene of its own)" : s.guessed ? " (found by its name)" : ""))))] : []),
       ...group("Used in the game", model.moves.filter(m => m.used)), ...group("Others in its files", model.moves.filter(m => !m.used)));
-    pick.disabled = !model.moves.length;
+    pick.disabled = !model.moves.length && !skills.some(s => s.id);
+    pick.value = wanted || "";
     moveNote.textContent = model.movesNote; moveNote.hidden = !model.movesNote;
-    if (!model.moves.some(m => m.id === wanted)) wanted = null;
-    showMove(false);
   };
 
   const change = (items, color) => {
@@ -336,17 +366,17 @@ function lookSection(spec, colors, touch) {
   drawColors(colors);
   const size = el("input", { type: "number", min: 25, max: 400, step: 1, value: look.size,
     oninput: e => { look.size = e.target.value === "" ? null : Number(e.target.value); touch(); } });
-  const view = kind => el("button", { type: "button", className: "quiet", onclick: () => { if (model) viewer.look(kind); } }, kind === "face" ? "Face" : "Whole body");
+  const view = kind => el("button", { type: "button", className: "quiet", onclick: () => { if (!model) return; camera.checked = false; drawCamera(); viewer.look(kind); label(); } }, kind === "face" ? "Face" : "Whole body");
   const node = el("section", {}, el("h3", {}, "Look"), el("div", { className: "look" },
-    el("div", {}, el("div", { className: "stage-box" }, canvas, note),
-      el("div", { className: "moves" }, pick, playButton, bar, count), moveNote,
+    el("div", {}, stage,
+      el("div", { className: "moves" }, pick, playButton, bar, count), cameraLine, moveNote,
       el("div", { className: "row", style: "margin-top:8px" }, view("body"), view("face"), el("span", { className: "soft" }, "Drag to turn, scroll to zoom, Shift and drag to move."))),
     el("div", {},
       el("div", { className: "two" }, el("label", { className: "field" }, "Color set from the game", color), el("label", { className: "field" }, "Size (%)", size)),
       swatches,
       el("div", { className: "group" }, el("h4", {}, "Parts (experimental)"),
         el("p", { className: "soft" }, "A new body brings its own moves and size, and keeps your head, stats, skills and voice. Swapped hair moves stiffly with the head. Play a few moves to check the fit."), parts))));
-  return { node, load };
+  return { node, load, drawSkills };
 }
 
 // The portrait or cut-in: from the 3D view, a file, or what was saved before.
@@ -413,7 +443,7 @@ function editor(id, spec, colors, baseName) {
     const box = picker(() => items.filter(i => !spec[key].some(s => s.ID === i.id) && !(key === "evility" && i.id === spec.uniqueEvility)),
       `Search to add (${items.length} available)`, line, i => {
         if (spec[key].length >= limit) return say(`There is room for ${limit}. Remove one first.`, true);
-        spec[key].push({ ID: i.id, learnLv: 1 }); touch(); draw();
+        spec[key].push({ ID: i.id, learnLv: 1 }); touch(); draw(); if (key === "act") look.drawSkills();
       });
     const draw = () => {
       list.replaceChildren(...spec[key].map((s, index) => {
@@ -421,7 +451,7 @@ function editor(id, spec, colors, baseName) {
         return el("li", {},
           el("div", { className: "grow" }, ...(item ? line(item) : [`ID ${s.ID}`])),
           el("label", { className: "field level" }, "Level", numberInput(() => s.learnLv, v => { s.learnLv = v; }, "Level learned")),
-          el("button", { type: "button", className: "quiet", onclick: () => { spec[key].splice(index, 1); touch(); draw(); } }, "Remove"));
+          el("button", { type: "button", className: "quiet", onclick: () => { spec[key].splice(index, 1); touch(); draw(); if (key === "act") look.drawSkills(); } }, "Remove"));
       }));
       box.refresh();
     };
