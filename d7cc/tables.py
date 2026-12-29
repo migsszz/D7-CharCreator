@@ -1,0 +1,264 @@
+"""Readers for the merged database tables the D7 mod loader writes.
+
+A table is a u32 row count, then for each row a u32 size and that many bytes.
+A row is its fields in order: i32 / f32 numbers, strings as u32 length
+(including the final NUL) plus UTF-8, and text in seven languages.
+
+Every reader checks that it used exactly the bytes of the row, so a game update
+that changes a layout gives a clear error instead of wrong values.
+"""
+import re
+import struct
+
+LANGS = ("jp", "en", "fr", "zhCn", "zhCht", "kr", "es")
+
+
+class TableError(Exception):
+    pass
+
+
+class Reader:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def _take(self, size):
+        end = self.pos + size
+        if size < 0 or end > len(self.data):
+            raise TableError("row is shorter than expected")
+        chunk = self.data[self.pos:end]
+        self.pos = end
+        return chunk
+
+    def i32(self):
+        return struct.unpack("<i", self._take(4))[0]
+
+    def f32(self):
+        return struct.unpack("<f", self._take(4))[0]
+
+    def text(self):
+        size = self.i32()
+        if size in (0, -1):
+            return ""
+        return self._take(size)[:-1].decode("utf-8", "replace")
+
+    def loc(self):
+        return {lang: self.text() for lang in LANGS}
+
+    def many(self, read):
+        count = self.i32()
+        if not 0 <= count <= len(self.data):
+            raise TableError("impossible list length %d" % count)
+        return [read() for _ in range(count)]
+
+    def fixed(self, count):
+        return [self.i32() for _ in range(count)]
+
+    def learn(self):
+        return {"ID": self.i32(), "learnLv": self.i32()}
+
+
+def split_rows(data):
+    try:
+        count = struct.unpack_from("<I", data, 0)[0]
+        pos, rows = 4, []
+        for _ in range(count):
+            size = struct.unpack_from("<I", data, pos)[0]
+            row = data[pos + 4:pos + 4 + size]
+            if len(row) != size:
+                raise TableError("table is cut off")
+            rows.append(row)
+            pos += 4 + size
+    except struct.error:
+        raise TableError("table is cut off") from None
+    if pos != len(data):
+        raise TableError("unexpected data after the last row")
+    return rows
+
+
+# (field name, kind). Kinds: i = int, f = float, s = string, loc = text in all
+# languages, a number = that many ints, "ints" = counted ints, "learn" = counted
+# {ID, learnLv}. The order is the order in the file and in the mod's JSON.
+CHARACTER = (
+    ("ID", "i"), ("enumName", "s"), ("name", "loc"), ("tribalName", "loc"),
+    ("refID", "i"), ("classID", "i"), ("jobID", "i"), ("jobRank", "i"),
+    ("sex", "i"), ("looks", "i"), ("width", "f"), ("height", "f"),
+    ("cellSize", "i"), ("cellType", "i"), ("hitRadius", "f"),
+    ("activateRadius", "f"), ("charaRank", "i"), ("isPileUp", "i"),
+    ("baseHP", "i"), ("baseSP", "i"), ("baseParam", 6), ("equipRateParam", 8),
+    ("attributeRate", 4), ("weaponResist", 8), ("weaponMastarly", 10),
+    ("moveRange", "i"), ("moveType", "i"), ("jump", "i"), ("attackRange", "i"),
+    ("counter", "i"), ("throwRange", "i"), ("critical", "i"),
+    ("levelUpNeedExpCorrect", "i"), ("expCoefficient", "i"),
+    ("moneyCoefficient", "i"), ("manaCoefficient", "i"), ("jobCoefficient", "i"),
+    ("goodWeapon", "ints"), ("modelID", "i"), ("weaponHandType", "i"),
+    ("colorID", "i"), ("partsColorID", "i"), ("exColorID", "i"),
+    ("scale2D", "f"), ("windowFaceID", "i"), ("cutInID", "i"),
+    ("feature", "ints"), ("featureAdd", "ints"), ("helpID", "i"),
+    ("helpIndex", "i"), ("voiceID", "i"), ("talkID", "i"),
+    ("uniqueEvilityID", "i"), ("evility", "learn"), ("normalAttack", "i"),
+    ("normalAttack_Giant", "i"), ("attack_Giant", "i"), ("act", "learn"),
+    ("actAdd", "learn"), ("giantEffectID", "i"), ("makaiJingiID", "i"),
+    ("personal", "ints"), ("togatherRate", "ints"),
+    ("deadEffectScriptModule", "s"), ("deadEffectScriptEntry", "s"),
+    ("version", "i"), ("region", "i"), ("product", "i"), ("platform", "i"),
+)
+CHARACLASS = (
+    ("ID", "i"), ("enumName", "s"), ("name", "s"), ("refId", "i"),
+    ("charaId", "i"), ("equipId", 4), ("extraColorFlag", "i"),
+    ("itemWorldDefaultAIType", "i"), ("evility", "learn"),
+    ("version", "i"), ("region", "i"), ("product", "i"), ("platform", "i"),
+)
+
+
+def _read_fields(reader, fields):
+    out = {}
+    for name, kind in fields:
+        if kind == "i":
+            out[name] = reader.i32()
+        elif kind == "f":
+            # Shortest decimal that is still the same 32-bit float.
+            out[name] = float("%.7g" % reader.f32())
+        elif kind == "s":
+            out[name] = reader.text()
+        elif kind == "loc":
+            out[name] = reader.loc()
+        elif kind == "ints":
+            out[name] = reader.many(reader.i32)
+        elif kind == "learn":
+            out[name] = reader.many(reader.learn)
+        else:
+            out[name] = reader.fixed(kind)
+    return out
+
+
+def _character(r):
+    return _read_fields(r, CHARACTER)
+
+
+def _characlass(r):
+    return _read_fields(r, CHARACLASS)
+
+
+def _charahelp(r):
+    out = {"ID": r.i32(), "charaId": r.i32(), "index": r.i32(),
+           "tribalName": r.loc(), "description": r.many(r.loc)}
+    r.fixed(4)
+    return out
+
+
+def _model(r):
+    out = {"ID": r.i32(), "enumName": r.text()}
+    for _ in range(3):  # comment, model file, animation file
+        r.text()
+    r.fixed(3)
+    r.many(lambda: (r.i32(), r.text(), r.i32(), r.i32()))
+    r.many(lambda: (r.text(), r.fixed(4)))
+
+    def texture():
+        r.text()
+        r.fixed(2)
+        return sum(1 for _ in range(24) if r.text())
+
+    # Number of colour variants the model has textures for.
+    out["colors"] = max(r.many(texture), default=0)
+    r.fixed(24 + 4)
+    return out
+
+
+def _evility(r):
+    out = {"ID": r.i32(), "enumName": r.text(), "name": r.loc(), "help": r.loc()}
+    _icon, _sort, out["cost"], _mana, out["isUnique"], _shop, out["isEnemyOnly"], _, _ = r.fixed(9)
+    for _ in range(3):
+        r.many(r.i32)
+
+    def cond():
+        r.i32()
+        args = r.many(r.f32)
+        r.i32()
+        return args
+
+    def effect():
+        r.fixed(3)
+        args = r.many(lambda: struct.unpack("<d", r._take(8))[0])
+        limit = r.f32()
+        r.fixed(2)
+        return {"args": args, "max": limit, "conds": r.many(cond)}
+
+    out["effects"] = r.many(effect)
+    r.fixed(3)
+    return out
+
+
+def _wish(r):
+    return {"ID": r.i32(), "enumName": r.text(), "name": r.loc()}
+
+
+def _act(r):
+    out = {"ID": r.i32(), "enumName": r.text()}
+    r.i32()  # the skill this one is a variant of
+    out["name"], out["help"] = r.loc(), r.loc()
+    return out
+
+
+# table name -> (row reader, whether the reader covers the whole row)
+READERS = {
+    "character": (_character, True),
+    "characlass": (_characlass, True),
+    "charahelp": (_charahelp, True),
+    "model": (_model, True),
+    "evility": (_evility, True),
+    "act": (_act, False),
+    "wish": (_wish, False),
+}
+
+
+def parse(table, data):
+    """Return {ID: row} for one table."""
+    read, whole = READERS[table]
+    out = {}
+    try:
+        for index, raw in enumerate(split_rows(data)):
+            reader = Reader(raw)
+            row = read(reader)
+            if whole and reader.pos != len(raw):
+                raise TableError("row %d has %d unread bytes" % (index, len(raw) - reader.pos))
+            out[row["ID"]] = row
+    except TableError as error:
+        raise TableError("Could not read the %s table: %s. The game or mod may have "
+                         "changed its format." % (table, error)) from None
+    return out
+
+
+def _number(value):
+    return "%g" % value
+
+
+def describe_evility(row, lang="en"):
+    """Fill the <effect 1 1> style placeholders of an evility's description."""
+    effects = row["effects"]
+    source = row["help"][lang]
+
+    def fill(match):
+        kind = match.group(1)
+        args = [int(n) - 1 for n in match.group(2).split()]
+        try:
+            effect = effects[args[0]]
+            if kind == "effect":
+                value = effect["args"][args[1]]
+                # "Decrease stats by -10%" would say it twice.
+                before = re.split(r"[.;]", source[:match.start()])[-1]
+                said = re.search(r"decreas|reduc|lower", before, re.I)
+                return _number(abs(value) if said else value)
+            if kind == "maxValue":
+                return _number(effect["max"])
+            return _number(effect["conds"][args[1]][args[2]])
+        except IndexError:
+            return "?"
+
+    text = re.sub(r"<(effect|maxValue|cond)((?: \d+)+)>", fill, source)
+    return clean(text)
+
+
+def clean(text):
+    return re.sub(r"\s+", " ", re.sub(r"<[^<>]*>", "", text)).strip()

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+# Never commit game or mod data
+*.dat
+*.dll
+*.exe
+*.zip
+/mods/
+/mkplugins/
+/save*/
