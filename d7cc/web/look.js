@@ -74,10 +74,24 @@ function decodeTexture(texture, swaps) {
 }
 
 const VERTEX_SHADER = `#version 300 es
-in vec3 position; in vec3 normal; in vec2 uv;
-uniform mat4 camera; uniform float grow;
+in vec3 position; in vec3 normal; in vec2 uv; in vec4 weights; in uvec4 bones;
+uniform mat4 camera; uniform float grow; uniform bool posed; uniform highp sampler2D joints;
 out vec2 place; out vec3 facing;
-void main() { place = uv; facing = normal; gl_Position = camera * vec4(position + normalize(normal) * grow, 1.0); }`;
+mat4 joint(uint n) {
+  int y = int(n);
+  return mat4(texelFetch(joints, ivec2(0, y), 0), texelFetch(joints, ivec2(1, y), 0), texelFetch(joints, ivec2(2, y), 0), texelFetch(joints, ivec2(3, y), 0));
+}
+void main() {
+  vec3 spot = position, way = normal;
+  float all = weights.x + weights.y + weights.z + weights.w;
+  if (posed && all > 0.0) {
+    mat4 move = (joint(bones.x) * weights.x + joint(bones.y) * weights.y + joint(bones.z) * weights.z + joint(bones.w) * weights.w) / all;
+    spot = (move * vec4(position, 1.0)).xyz;
+    way = mat3(move) * normal;
+  }
+  place = uv; facing = way;
+  gl_Position = camera * vec4(spot + way / max(length(way), 1e-6) * grow, 1.0);
+}`;
 const PIXEL_SHADER = `#version 300 es
 precision mediump float;
 in vec2 place; in vec3 facing;
@@ -94,6 +108,63 @@ const multiply = (a, b) => Array.from({ length: 16 }, (_, i) => {
   return a[row] * b[column * 4] + a[row + 4] * b[column * 4 + 1] + a[row + 8] * b[column * 4 + 2] + a[row + 12] * b[column * 4 + 3];
 });
 
+const floats = text => new Float32Array(fromBase64(text).buffer);
+
+// a * b for turns written as x, y, z, w
+const turnBy = (a, b) => [
+  a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+  a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+  a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+  a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]];
+const angles = ([x, y, z]) => {  // around x, then y, then z
+  const half = (a, axis) => { const q = [0, 0, 0, Math.cos(a / 2)]; q[axis] = Math.sin(a / 2); return q; };
+  return turnBy(half(z, 2), turnBy(half(y, 1), half(x, 0)));
+};
+
+// The skeleton of a model. pose() gives one matrix per joint that moves the vertices.
+class Skeleton {
+  constructor(data) {
+    Object.assign(this, { parents: data.parents, joints: data.joints, head: data.head });
+    this.rest = floats(data.rest);
+    const binds = floats(data.binds);
+    this.binds = data.joints.map(j => j < 0 ? null : binds.subarray(j * 16, j * 16 + 16));
+    this.count = binds.length / 16;
+    this.setMove(null);
+  }
+
+  setMove(move) {
+    this.move = move;
+    this.tracks = this.parents.map(() => [null, null, null]);
+    if (!move) return;
+    const keys = floats(move.keys);
+    let at = 0;
+    for (const [node, kind, count] of move.tracks) {
+      this.tracks[node][kind] = keys.subarray(at, at += count * 3);
+    }
+    const strengths = floats(move.strengths);
+    at = 0;
+    this.faces = move.faces.map(([shape, count]) => ({ shape, keys: strengths.subarray(at, at += count) }));
+  }
+
+  strengths(frame) { return this.move ? this.faces.map(f => [f.shape, f.keys[f.keys.length > 1 ? frame : 0]]) : []; }
+
+  pose(frame) {
+    const out = new Float32Array(this.count * 16), world = [];
+    this.parents.forEach((parent, n) => {
+      const r = this.rest.subarray(n * 14, n * 14 + 14);
+      const [size, turn, place] = this.tracks[n].map(k => k && (k.length > 3 ? k.subarray(frame * 3, frame * 3 + 3) : k));
+      const [x, y, z, w] = turnBy(r.subarray(10, 14), turn ? angles(turn) : r.subarray(3, 7));
+      const [a, b, c] = size || r, [px, py, pz] = place || r.subarray(7, 10);
+      const own = [(1 - 2 * (y * y + z * z)) * a, 2 * (x * y + z * w) * a, 2 * (x * z - y * w) * a, 0,
+        2 * (x * y - z * w) * b, (1 - 2 * (x * x + z * z)) * b, 2 * (y * z + x * w) * b, 0,
+        2 * (x * z + y * w) * c, 2 * (y * z - x * w) * c, (1 - 2 * (x * x + y * y)) * c, 0, px, py, pz, 1];
+      world[n] = parent < 0 ? own : multiply(world[parent], own);
+      if (this.joints[n] >= 0) out.set(multiply(world[n], this.binds[n]), this.joints[n] * 16);
+    });
+    return out;
+  }
+}
+
 class Viewer {
   constructor(canvas) {
     this.canvas = canvas;
@@ -106,12 +177,19 @@ class Viewer {
       gl.compileShader(shader);
       gl.attachShader(program, shader);
     }
-    ["position", "normal", "uv"].forEach((name, i) => gl.bindAttribLocation(program, i, name));
+    ["position", "normal", "uv", "weights", "bones"].forEach((name, i) => gl.bindAttribLocation(program, i, name));
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("This browser cannot show 3D models.");
     gl.useProgram(program);
-    this.at = Object.fromEntries(["camera", "grow", "light", "line"].map(n => [n, gl.getUniformLocation(program, n)]));
-    this.buffers = Array.from({ length: 4 }, () => gl.createBuffer());
+    this.at = Object.fromEntries(["camera", "grow", "light", "line", "posed", "joints"].map(n => [n, gl.getUniformLocation(program, n)]));
+    this.buffers = Array.from({ length: 6 }, () => gl.createBuffer());
+    this.pose = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.pose);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(this.at.joints, 1);
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
     this.model = null;
@@ -173,6 +251,14 @@ class Viewer {
     upload(1, gl.ARRAY_BUFFER, fromBase64(model.normals)); attribute(1, 3, gl.FLOAT);
     upload(2, gl.ARRAY_BUFFER, fromBase64(model.uvs)); attribute(2, 2, gl.HALF_FLOAT);
     upload(3, gl.ELEMENT_ARRAY_BUFFER, fromBase64(model.indices));
+    upload(4, gl.ARRAY_BUFFER, fromBase64(model.weights)); attribute(3, 4, gl.HALF_FLOAT);
+    upload(5, gl.ARRAY_BUFFER, fromBase64(model.bones));
+    gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, 0, 0);
+    this.spots = spots;
+    this.shapes = model.shapes.map(s => ({ spots: new Uint32Array(fromBase64(s.spots).buffer), moves: floats(s.moves) }));
+    this.skeleton = new Skeleton(model.skeleton);
+    this.matrices = null;
+    this.shaped = "[]";
     const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
     for (let i = 0; i < spots.length; i++) { const k = i % 3; low[k] = Math.min(low[k], spots[i]); high[k] = Math.max(high[k], spots[i]); }
     this.box = { low, high };
@@ -184,6 +270,34 @@ class Viewer {
     model.tables = Object.fromEntries(Object.entries(model.groups).map(([part, text]) => [part, fromBase64(text)]));
     this.painted = model.textures.map(() => null);
     if (!keepView) this.look("body");
+  }
+
+  // A move from the server, or null for the resting pose.
+  setMove(move) {
+    this.skeleton.setMove(move);
+    this.showFrame(move ? move.first : 0);
+  }
+
+  showFrame(frame) {
+    const gl = this.gl, skeleton = this.skeleton;
+    const faces = skeleton.strengths(frame).filter(([, strength]) => strength), state = JSON.stringify(faces);
+    if (state !== this.shaped) {
+      this.shaped = state;
+      const spots = this.spots.slice();
+      for (const [n, strength] of faces) {
+        const shape = this.shapes[n];
+        shape.spots.forEach((v, i) => { for (let k = 0; k < 3; k++) spots[v * 3 + k] += shape.moves[i * 3 + k] * strength; });
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[0]);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, spots);
+    }
+    this.matrices = skeleton.move && skeleton.count ? skeleton.pose(frame) : null;
+    if (this.matrices) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 4, skeleton.count, 0, gl.RGBA, gl.FLOAT, this.matrices);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    this.draw();
   }
 
   // colors: part -> { old color: new color }
@@ -224,7 +338,9 @@ class Viewer {
     this.reach = Math.max(tall, (high[0] - low[0]) * .8) * .56;
     this.center = [(low[0] + high[0]) / 2, (low[1] + high[1]) / 2, 0];
     if (kind === "face" && this.head) {
-      this.center = [this.head[0], this.head[1] + (high[1] - this.head[1]) * .3, this.head[2]];
+      const up = [this.head[0], this.head[1] + (high[1] - this.head[1]) * .3, this.head[2]];
+      const m = this.matrices && this.matrices.subarray(this.skeleton.head * 16);
+      this.center = m ? [0, 1, 2].map(k => m[k] * up[0] + m[k + 4] * up[1] + m[k + 8] * up[2] + m[k + 12]) : up;
       this.zoom = this.reach / (Math.max(high[1] - this.head[1], tall * .12) * .75);
     }
     this.draw();
@@ -248,6 +364,7 @@ class Viewer {
     const view = multiply([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -away, 1], multiply(rotate, move));
     const lensing = [lens * h / w, 0, 0, 0, 0, lens, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0];
     gl.uniformMatrix4fv(this.at.camera, false, multiply(lensing, view));
+    gl.uniform1i(this.at.posed, this.matrices ? 1 : 0);
     // The light stays at the viewer's upper left.
     const light = [-.4, .5, .77];
     gl.uniform3f(this.at.light, ...[0, 1, 2].map(i => rotate[i * 4] * light[0] + rotate[i * 4 + 1] * light[1] + rotate[i * 4 + 2] * light[2]));

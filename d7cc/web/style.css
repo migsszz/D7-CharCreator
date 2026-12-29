@@ -70,3 +70,5 @@ label.field > input, label.field > select { display: block; margin-top: 3px; col
   background: repeating-conic-gradient(var(--line) 0 25%, var(--card) 0 50%) 0 0 / 20px 20px; }
 input[type=range] { padding: 0; }
 @media (max-width: 760px) { .look, .pictures { grid-template-columns: minmax(0, 1fr); } .stage-box { height: 400px; } }
+.moves { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 8px; margin-top: 8px; align-items: center; }
+.moves .count { text-align: right; font-variant-numeric: tabular-nums; }

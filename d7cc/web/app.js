@@ -169,6 +169,7 @@ function lookSection(spec, colors, touch) {
       }
       model = fresh;
       viewer.setModel(model, keepView);
+      drawMoves();
       drawColors(model.colors);
       note.hidden = true;
       drawSwatches(); drawParts(); paint();
@@ -180,6 +181,71 @@ function lookSection(spec, colors, touch) {
       drawSwatches(); drawParts();
       return false;
     }
+  };
+
+  // ---- animations
+  const cache = new Map();
+  let wanted = null, move = null, time = 0, playing = false, last = 0, ticket = 0;
+  const pick = el("select", { "aria-label": "Move", onchange: e => { wanted = e.target.value === "" ? null : Number(e.target.value); showMove(true); } });
+  const playButton = el("button", { type: "button", className: "quiet play", disabled: true, onclick: () => play(!playing) }, "Play");
+  const bar = el("input", { type: "range", min: 0, max: 0, step: 1, value: 0, disabled: true, "aria-label": "Frame",
+    oninput: e => { play(false); time = Number(e.target.value); viewer.showFrame(time); label(); } });
+  const count = el("span", { className: "soft count" });
+  const label = () => {
+    bar.value = Math.floor(time);
+    count.textContent = move ? `${Math.floor(time) + 1} / ${move.frames}` : "";
+  };
+  const tick = now => {
+    if (!playing || !canvas.isConnected || !viewer) { playing = false; return; }
+    time = (time + Math.min(now - last, 250) / 1000 * move.rate) % move.frames;
+    last = now;
+    viewer.showFrame(Math.floor(time));
+    label();
+    requestAnimationFrame(tick);
+  };
+  const play = on => {
+    const start = on && move && !playing;
+    playing = Boolean(on && move);
+    playButton.textContent = playing ? "Pause" : "Play";
+    if (start) { last = performance.now(); requestAnimationFrame(tick); }
+  };
+  const showMove = async start => {
+    const turn = ++ticket, run = start || playing, body = `${bodyId()} ${wanted}`, keep = start ? null : time;
+    play(false);
+    let next = null;
+    if (wanted !== null) {
+      next = cache.get(body);
+      try {
+        if (!next) cache.set(body, next = await api("/api/move", { spec: { base: spec.base, color: spec.color, look }, move: wanted }));
+      } catch (error) {
+        if (turn !== ticket) return;
+        say(error.message, true);
+        wanted = null; next = null;
+      }
+      if (turn !== ticket || !canvas.isConnected) return;
+      if (cache.size > 12) cache.delete(cache.keys().next().value);
+    }
+    move = next;
+    pick.value = wanted === null ? "" : String(wanted);
+    time = !move ? 0 : keep !== null && keep < move.frames ? keep : move.first;
+    bar.max = move ? move.frames - 1 : 0;
+    bar.disabled = playButton.disabled = !move;
+    viewer.setMove(move);
+    viewer.showFrame(Math.floor(time));
+    label();
+    play(run);
+  };
+  const moveNote = el("p", { className: "soft", hidden: true });
+  // After a new model: the same move again if this body has it.
+  const drawMoves = () => {
+    const option = m => el("option", { value: m.id }, `${m.name} (${m.id})`);
+    const group = (title, items) => items.length ? [el("optgroup", { label: title }, ...items.map(option))] : [];
+    pick.replaceChildren(el("option", { value: "" }, "Resting pose"),
+      ...group("Used in the game", model.moves.filter(m => m.used)), ...group("Others in its files", model.moves.filter(m => !m.used)));
+    pick.disabled = !model.moves.length;
+    moveNote.textContent = model.movesNote; moveNote.hidden = !model.movesNote;
+    if (!model.moves.some(m => m.id === wanted)) wanted = null;
+    showMove(false);
   };
 
   const change = (items, color) => {
@@ -273,12 +339,13 @@ function lookSection(spec, colors, touch) {
   const view = kind => el("button", { type: "button", className: "quiet", onclick: () => { if (model) viewer.look(kind); } }, kind === "face" ? "Face" : "Whole body");
   const node = el("section", {}, el("h3", {}, "Look"), el("div", { className: "look" },
     el("div", {}, el("div", { className: "stage-box" }, canvas, note),
+      el("div", { className: "moves" }, pick, playButton, bar, count), moveNote,
       el("div", { className: "row", style: "margin-top:8px" }, view("body"), view("face"), el("span", { className: "soft" }, "Drag to turn, scroll to zoom, Shift and drag to move."))),
     el("div", {},
       el("div", { className: "two" }, el("label", { className: "field" }, "Color set from the game", color), el("label", { className: "field" }, "Size (%)", size)),
       swatches,
       el("div", { className: "group" }, el("h4", {}, "Parts (experimental)"),
-        el("p", { className: "soft" }, "A new body brings its own moves and size, and keeps your head, stats, skills and voice. Swapped hair moves stiffly with the head. Check the preview from all sides."), parts))));
+        el("p", { className: "soft" }, "A new body brings its own moves and size, and keeps your head, stats, skills and voice. Swapped hair moves stiffly with the head. Play a few moves to check the fit."), parts))));
   return { node, load };
 }
 

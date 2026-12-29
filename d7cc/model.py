@@ -250,6 +250,8 @@ class Model:
         # name -> (joint number, node number, inverse bind matrix); numbers -> parent name
         self.joints, at, parents, nodes = {}, 32, {}, {}
         self.joint_names = []
+        # Per node: name, parent, joint number or -1, and 14 numbers: size, turn, place, direction
+        self.nodes = []
         total = h[5]
         for number in range(total):
             index, flags, name = struct.unpack_from("<HHi", d, at)
@@ -257,6 +259,10 @@ class Model:
             if index != number:
                 raise AssetError("this model has a skeleton the tool does not know")
             parents[number] = parent
+            if parent >= number:
+                raise AssetError("this model has a skeleton the tool does not know")
+            self.nodes.append((_text(d, at + name).decode("utf-8", "replace"), parent,
+                               joint if flags & 0x800 else -1, struct.unpack_from("<14f", d, at + 32)))
             if flags & 0x800:
                 if joint != len(self.joint_names):
                     raise AssetError("this model has a skeleton the tool does not know")

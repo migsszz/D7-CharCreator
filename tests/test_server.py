@@ -35,6 +35,7 @@ class Server(Case):
         self.assertEqual(self.ask("POST", "/api/save", {"id": None, "spec": spec})[0], 200)
         self.assertEqual(len(json.loads(self.ask("GET", "/api/state")[1])["characters"]), 1)
         self.assertIn("swatches", json.loads(self.ask("POST", "/api/preview", {"spec": spec})[1]))
+        self.assertEqual(json.loads(self.ask("POST", "/api/move", {"spec": spec, "move": 10000})[1])["frames"], 3)
         status, text = self.ask("GET", "/api/image?id=12000&kind=portrait")
         self.assertEqual((status, "missing" in text), (400, True))
         self.assertEqual(self.ask("POST", "/api/remove", {"id": 12000})[0], 200)

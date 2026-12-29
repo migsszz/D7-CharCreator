@@ -550,9 +550,23 @@ class Look:
             for color, group in source.members[part].items():
                 table[color] = group
             groups[PARTS[part]] = pack(table)
+        shapes, first = [{"spots": [], "moves": []} for _ in model.shape_ids], 0
+        for mesh in model.meshes:
+            for shape, moved in zip(shapes, mesh.shapes):
+                shape["spots"] += [struct.pack("<I", first + vertex) for vertex, _ in moved]
+                shape["moves"] += [change[:12] for _, change in moved]
+            first += mesh.count
+        binds = [struct.pack("<16f", *model.joints[name][2]) for name in model.joint_names]
+        skeleton = {"parents": [n[1] for n in model.nodes], "joints": [n[2] for n in model.nodes],
+                    "rest": pack(b"".join(struct.pack("<14f", *n[3]) for n in model.nodes)),
+                    "binds": pack(b"".join(binds)),
+                    "head": model.joints[HEAD][0] if model.head else -1}
         head = None
         if model.head:
             head = _invert(model.joints[HEAD][2])[12:15]
         return {"positions": pack(b"".join(spots)), "normals": pack(b"".join(normals)), "uvs": pack(b"".join(uvs)),
                 "indices": pack(indices.tobytes()), "draws": draws, "textures": textures, "groups": groups,
-                "swatches": self.swatches(), "head": head}
+                "swatches": self.swatches(), "head": head, "skeleton": skeleton,
+                "weights": pack(b"".join(m.streams[4] for m in model.meshes)),
+                "bones": pack(b"".join(m.streams[5] for m in model.meshes)),
+                "shapes": [{key: pack(b"".join(parts)) for key, parts in shape.items()} for shape in shapes]}

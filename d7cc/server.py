@@ -85,6 +85,8 @@ class App:
             return self.need().save(body.get("spec"), body.get("id"), body.get("images"))
         if path == "/api/preview":
             return self.need().preview(body.get("spec"))
+        if path == "/api/move":
+            return self.need().move(body.get("spec"), body.get("move"))
         if path == "/api/remove":
             self.need().remove(body.get("id"))
             return {}

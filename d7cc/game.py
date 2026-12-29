@@ -9,8 +9,8 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from . import looks, tables, texture
-from .archive import AssetError, Assets, pack
+from . import looks, motion, tables, texture
+from .archive import AssetError, Assets, pack, unpack
 from .tables import LANGS
 
 MOD = "d7cc_characters"          # our own mod folder, nothing else is written in mods/
@@ -583,8 +583,39 @@ class Game:
         except AssetError as error:
             raise CreatorError(str(error)) from None
 
+    def _moves(self, body):
+        """The moves of a body, and why there are none."""
+        try:
+            found = motion.moves(self.assets, self.tables["model"][body["modelID"]],
+                                 self.tables["modelsequence"].get(body["modelID"]))
+            return found, "" if found else "No animations were found for this body."
+        except AssetError as error:
+            return [], "The animations of this body cannot be shown: %s." % str(error).rstrip(".")
+
+    def move(self, spec, ident):
+        """The keys of one move for the body of a spec."""
+        base, look, color, _ = self._shown(spec)
+        body = self._body(base, look)
+        move = next((m for m in self._moves(body)[0] if m["id"] == ident), None)
+        if not move:
+            raise CreatorError("This body does not have that move.")
+        model = self._source(body["ID"], color).model
+        try:
+            data = motion.read_move(unpack(self.assets.read(move["file"]))[1], [n[0] for n in model.nodes],
+                                    [n.decode("utf-8", "replace") for n in model.shaped_names()])
+        except AssetError as error:
+            raise CreatorError("The move %s cannot be shown: %s." % (move["name"], str(error).rstrip("."))) from None
+        return {**data, "first": move["first"] if move["first"] < data["frames"] else 0}
+
     def preview(self, spec):
         """The model for the page, from the parts of a spec that decide its shape."""
+        base, look, color, colors = self._shown(spec)
+        moves, note = self._moves(self._body(base, look))
+        moves = [{key: m[key] for key in ("id", "name", "used")} for m in moves]
+        return {**self.look(base, color, look).preview(), "colors": colors, "moves": moves, "movesNote": note}
+
+    def _shown(self, spec):
+        """(base, look, color, number of colors) of a spec that may not be finished yet."""
         problems = []
 
         def number(value, label, low, high):
@@ -596,7 +627,7 @@ class Game:
             raise CreatorError("\n".join(problems))
         colors = self.color_count(self._body(base, look))
         color = number(spec.get("color"), "", 0, colors - 1)
-        return {**self.look(base, color, look).preview(), "colors": colors}
+        return base, look, color, colors
 
     def _build_look(self, spec, ident):
         """(rows, files) of a character with a model of its own."""

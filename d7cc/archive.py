@@ -157,7 +157,7 @@ class Assets:
             if mod in skip or not root.is_dir():
                 continue
             for path in root.rglob("*"):
-                if path.suffix.lower() in (".nltx", ".nmbm"):
+                if path.suffix.lower() in (".nltx", ".nmbm", ".nmbs", ".nmba"):
                     self.loose[path.relative_to(root).as_posix().lower()] = path
 
     def _open_archives(self):
@@ -169,6 +169,14 @@ class Assets:
                 self.archives.append(Archive(path))
             except (AssetError, OSError, struct.error):
                 pass
+
+    def has(self, name):
+        name = name.replace("\\", "/").lower()
+        if name in self.loose:
+            return True
+        if self.archives is None:
+            self._open_archives()
+        return any(name in archive.files for archive in self.archives)
 
     def read(self, name):
         name = name.replace("\\", "/").lower()

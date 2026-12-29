@@ -168,6 +168,28 @@ class Looks(Case):
         self.game.save(self.spec(look=self.look(body=1011)), 12000)
         self.assertEqual(self.row("model", 401200000)["modelFileName"], fake.FOLDER + "mage.nmbm")
 
+    def test_moves(self):
+        shown = self.game.preview(self.spec())
+        self.assertEqual([(m["name"], m["id"], m["used"]) for m in shown["moves"]],
+                         [("Stand", 0, True), ("Idle", 105, True), ("Walk", 10000, True), ("Point A", 50800, False)])
+        self.assertEqual((shown["movesNote"], shown["skeleton"]["parents"]), ("", [-1, 0, 1]))
+        move = self.game.move(self.spec(), 105)
+        self.assertEqual((move["frames"], move["rate"], move["first"]), (3, 60, 1))
+        self.assertEqual(move["tracks"], [[0, 0, 1], [0, 2, 3], [1, 1, 1]])
+        self.assertEqual(struct.unpack("<15f", base64.b64decode(move["keys"])),
+                         (1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 1.5))
+        self.assertEqual(move["faces"], [[1, 3]])
+        self.assertEqual(struct.unpack("<3f", base64.b64decode(move["strengths"])), (0, .5, 1))
+        with self.assertRaisesRegex(g.CreatorError, "Stand cannot be shown"):
+            self.game.move(self.spec(), 0)
+        for ident in (20000, 40000, None, "x"):
+            with self.assertRaisesRegex(g.CreatorError, "does not have that move"):
+                self.game.move(self.spec(), ident)
+        # The mage has no list of moves. Everything else still works.
+        other = self.game.preview(self.spec(look=self.look(body=1011)))
+        self.assertEqual(other["moves"], [])
+        self.assertIn("cannot be shown", other["movesNote"])
+
     def test_pictures(self):
         entry = self.save(images=self.pictures(), portrait=True, cutin=True)
         character = self.row("character", 12000)

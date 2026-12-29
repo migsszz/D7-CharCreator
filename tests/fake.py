@@ -58,7 +58,7 @@ FOLDER = "data/model/character/hero/"
 def model(ident, colors, name="hero"):
     files = [["%s_%s_%d.nltx" % (name, part, i) if i < colors else "" for i in range(24)] for part in ("other", "base")]
     info = b"".join(text(FOLDER) + i32(0, 0) + b"".join(map(text, f)) for f in files)
-    return (i32(ident) + text("MODEL") + text("") + text(FOLDER + name + ".nmbm") + text("a.nmbs") + i32(2, 110, 0)
+    return (i32(ident) + text("MODEL") + text("") + text(FOLDER + name + ".nmbm") + text(FOLDER + name + ".nmbs") + i32(2, 110, 0)
             + i32(0) + i32(0) + i32(2) + info + i32(*[0] * 28))
 
 
@@ -79,7 +79,8 @@ def nodes(joints):
     size = 32 + 224 * len(joints)
     for n, (name, parent, height) in enumerate(joints):
         at = 32 + 224 * n
-        records.append((struct.pack("<HHi2i", n, 0x800, size + len(strings) - at, n, parent)).ljust(160, b"\0")
+        records.append(((struct.pack("<HHi2i", n, 0x800, size + len(strings) - at, n, parent)).ljust(32, b"\0")
+                        + struct.pack("<14f", 1, 1, 1, 0, 0, 0, 1, 0, height if parent <= 0 else 0, 0, 0, 0, 0, 1)).ljust(160, b"\0")
                        + matrix(0, -height, 0))
         strings += name.encode() + b"\0"
     return struct.pack("<5I2H2I", 0, 32, 3, 0, 160, len(joints), len(joints), 32, 160) + b"".join(records) + strings
@@ -124,6 +125,41 @@ def nmb(name, height, shape_names=("BS_Close", "Look_Up"), hair_joint="Hair1", k
     return out.write()
 
 
+def nmbs(rows):
+    """rows: (move number, first frame, file name)."""
+    records, strings = b"", b"./rig.nmbm\0"
+    for number, first, name in rows:
+        records += struct.pack("<6I", number, first, len(strings), 1, 0, 0)
+        strings += name.encode() + b"\0"
+    names = 52 + len(records)
+    head = struct.pack("<9I", len(rows), 0, 0, names - 24, 0, 0, 0, 0, 0)[:20]
+    return b"NMBS" + bytes(28) + head + records + strings
+
+
+def nmba(tracks, faces=(), frames=3):
+    """tracks: node -> {channel: [(x, y, z)]}. faces: (shape, [strength])."""
+    records = b""
+    for n, (node, channels) in enumerate(tracks.items()):
+        body = b""
+        for k, (channel, keys) in enumerate(channels.items()):
+            size = 12 + 20 * len(keys)
+            body += struct.pack("<I2HI", size if k < len(channels) - 1 else 0, channel, len(keys), 0)
+            body += b"".join(struct.pack("<I4f", 2, *key, 1) for key in keys)
+        records += struct.pack("<8I", n, 0, 0, 0, 32 + len(body), 0, n,
+                               32 + len(body) + len(node) + 1 if n < len(tracks) - 1 else 0) \
+            + body + node.encode() + b"\0"
+    out = chunk(b"TIME", struct.pack("<5f4I", 0, frames - 1, 0, frames - 1, 60, frames, 0, 0, 0)
+                + struct.pack("<%df" % frames, *range(frames)))
+    out += chunk(b"TRSA", struct.pack("<7I", 0, 28, 3, 3, 32, len(tracks), 12) + records)
+    shapes, strings = b"", b""
+    for name, keys in faces:
+        shapes += struct.pack("<I2H2I", 0, 1, len(keys), 0, len(strings)) + b"".join(struct.pack("<If", 11, k) for k in keys)
+        strings += name.encode() + b"\0"
+    if faces:
+        out += chunk(b"BLSA", struct.pack("<7I", 0, 28, 1, 1, len(shapes), 16, len(faces)) + shapes + strings)
+    return b"NMA\0" + bytes(28) + out + chunk(b"EOFC", b"") + bytes(96)
+
+
 RED, BLUE, SKIN = 0xF800, 0x001F, 0xFF38
 
 
@@ -149,6 +185,13 @@ def assets():
     """Game files: the hero's (red coat, blue hair) and the mage's (the other way round)."""
     out = {FOLDER + "hero.nmbm": wrapped(nmb("hero", 2)),
            FOLDER + "mage.nmbm": wrapped(nmb("mage", 5, ("Look_Up", "BS_Extra"), "MageHair", 0x33))}
+    walk = nmba({"Root": {14: [(1, 1, 1)], 16: [(0, 0, 0), (0, 1, 0), (0, 2, 0)]}, "Other": {15: [(0, 0, 0)]},
+                 "Head_M": {15: [(0, 0, 1.5)]}}, [("Look_Up", [0, .5, 1]), ("BS_Unknown", [1])])
+    out.update({FOLDER + "hero.nmbs": wrapped(nmbs([(0, 0, "./Move/ANM_01_000000_Stand.nmba"), (105, 1, "./Move/walk.nmba"),
+                                                    (10000, 0, "./Move/walk.nmba"), (20000, 0, "./Move/gone.nmba"),
+                                                    (40000, 0, "./Move/walk.nmba"), (50800, 0, "./Move/ANM_01_050800_PointA.nmba")])),
+                FOLDER + "Move/ANM_01_000000_Stand.nmba": wrapped(walk[:-168]), FOLDER + "Move/walk.nmba": wrapped(walk),
+                FOLDER + "Move/ANM_01_050800_PointA.nmba": wrapped(walk)})
     for name, coat, hair in (("hero", RED, BLUE), ("mage", BLUE, RED)):
         for n in range(4):
             out[FOLDER + "%s_other_%d.nltx" % (name, n)] = paint(coat, hair)
@@ -210,7 +253,7 @@ def tables(extra_characters=()):
         "charahelp": table([help_row(10), help_row(1010)]),
         "model": table([model(100, 4), model(101, 4, "mage")]),
         "modelinfo": table([modelinfo(100), modelinfo(101)]),
-        "modelsequence": table([i32(100, *[0] * 4, *range(20))]),
+        "modelsequence": table([i32(100, *[0] * 4, 0, 105, 10000, *[0] * 17)]),
         "evility": table([evility(1, "Main"), evility(2, "Boost", "Gain <effect 1 1>%, up to <maxValue 1> (<cond 1 1 1>)."),
                           evility(3, "Magic"), evility(4, "Boss only", enemy=1)]),
         "act": table([act(500, "Slash"), act(501, "Fire"), act(502, "Unused")]),
