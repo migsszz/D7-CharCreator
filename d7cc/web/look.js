@@ -151,6 +151,12 @@ const angles = ([x, y, z]) => {  // around x, then y, then z
 };
 
 // The skeleton of a model. pose() gives one matrix per joint that moves the vertices.
+// Size, turn and place as a matrix
+const compose = ([a, b, c], [x, y, z, w], [px, py, pz]) => [
+  (1 - 2 * (y * y + z * z)) * a, 2 * (x * y + z * w) * a, 2 * (x * z - y * w) * a, 0,
+  2 * (x * y - z * w) * b, (1 - 2 * (x * x + z * z)) * b, 2 * (y * z + x * w) * b, 0,
+  2 * (x * z + y * w) * c, 2 * (y * z - x * w) * c, (1 - 2 * (x * x + y * y)) * c, 0, px, py, pz, 1];
+
 class Skeleton {
   constructor(data) {
     Object.assign(this, { parents: data.parents, joints: data.joints, head: data.head, root: data.root });
@@ -182,9 +188,12 @@ class Skeleton {
   }
 
   // Which nodes are shown. A hidden node hides everything below it.
-  shown(frame) {
-    const out = new Uint8Array(this.parents.length).fill(1);
+  // switches: [frame, node, shown] from the script, in order.
+  shown(frame, switches = []) {
+    const out = new Uint8Array(this.parents.length).fill(1), off = new Set();
     for (const [node, keys] of this.showing) out[node] = keys[keys.length > 1 ? frame : 0];
+    for (const [start, node, on] of switches) if (start <= frame) { if (on) off.delete(node); else off.add(node); }
+    for (const node of off) out[node] = 0;
     this.parents.forEach((parent, n) => { if (parent >= 0 && !out[parent]) out[n] = 0; });
     return out;
   }
@@ -208,11 +217,7 @@ class Skeleton {
     this.parents.forEach((parent, n) => {
       const r = this.rest.subarray(n * 14, n * 14 + 14);
       const [size, turn, place] = this.tracks[n].map(k => k && (k.length > 3 ? k.subarray(frame * 3, frame * 3 + 3) : k));
-      const [x, y, z, w] = turnBy(r.subarray(10, 14), turn ? angles(turn) : r.subarray(3, 7));
-      const [a, b, c] = size || r, [px, py, pz] = place || r.subarray(7, 10);
-      const own = [(1 - 2 * (y * y + z * z)) * a, 2 * (x * y + z * w) * a, 2 * (x * z - y * w) * a, 0,
-        2 * (x * y - z * w) * b, (1 - 2 * (x * x + z * z)) * b, 2 * (y * z + x * w) * b, 0,
-        2 * (x * z + y * w) * c, 2 * (y * z - x * w) * c, (1 - 2 * (x * x + y * y)) * c, 0, px, py, pz, 1];
+      const own = compose(size || r, turnBy(r.subarray(10, 14), turn ? angles(turn) : r.subarray(3, 7)), place || r.subarray(7, 10));
       world[n] = parent < 0 ? own : multiply(world[parent], own);
     });
     return world;
@@ -250,14 +255,15 @@ function jointTexture(gl) {
 
 // The effects and props of one skill scene.
 class Effects {
-  constructor(gl, data) {
+  constructor(gl, data, program) {
     this.gl = gl;
+    this.switches = data.switches;
     this.draws = data.draws;
     this.skeleton = new Skeleton(data.skeleton);
     this.skeleton.setMove(data.move);
     this.frames = data.move.frames;
     this.materials = data.materials.map(m => ({ ...m, changes: Object.fromEntries(Object.entries(m.changes).map(([k, v]) => [k, floats(v)])) }));
-    Object.assign(this, makeProgram(gl, EFFECT_VERTEX, EFFECT_PIXEL, ["position", "normal", "uv", "weights", "bones", "tint"]));
+    Object.assign(this, program);
     this.array = gl.createVertexArray();
     gl.bindVertexArray(this.array);
     this.buffers = [];
@@ -296,12 +302,14 @@ class Effects {
     this.buffers.forEach(b => gl.deleteBuffer(b));
     gl.deleteTexture(this.pose || null);
     gl.deleteVertexArray(this.array);
-    gl.deleteProgram(this.program);
   }
 
-  // What to draw in a frame, in order: solid things, then see-through ones from back to front.
-  list(frame, eye) {
-    const world = this.skeleton.worlds(frame), shown = this.skeleton.shown(frame), solid = [], clear = [];
+  // What to draw in a frame: solid things and see-through ones, those from back to front.
+  // at: where the whole model is, as a matrix. tint: a color for all of it.
+  list(frame, eye, at = null, tint = [1, 1, 1]) {
+    const shown = this.skeleton.shown(frame, this.switches), solid = [], clear = [];
+    let world = this.skeleton.worlds(frame);
+    if (at) world = world.map(m => multiply(at, m));
     for (const draw of this.draws) {
       const material = this.materials[draw.material], texture = this.textures[material.texture];
       if (!texture || !shown[draw.node]) continue;
@@ -311,16 +319,17 @@ class Effects {
       const m = world[draw.node], [x, y, z] = draw.middle;
       const away = Math.hypot(...[0, 1, 2].map(k => m[k] * x + m[k + 4] * y + m[k + 8] * z + m[k + 12] - eye[k]));
       const size = draw.size * Math.max(...[0, 4, 8].map(k => Math.hypot(m[k], m[k + 1], m[k + 2])));
-      const item = { draw, material, texture, matrix: m, color: [0, 1, 2].map(k => now(`color${k}`, material.color[k])).concat(alpha),
+      const item = { draw, material, texture, matrix: m, color: [0, 1, 2].map(k => now(`color${k}`, material.color[k]) * tint[k]).concat(alpha),
         offset: [0, 1].map(k => now(`offset${k}`, material.offset[k])),
         // Domes around the viewer are the background.
         away: away < size && draw.count > 12 ? away + size : away };
       (material.kind === "opaque" || material.kind === "test" ? solid : clear).push(item);
     }
-    return { solid, clear: clear.sort((a, b) => b.away - a.away), pose: this.skinned ? this.skeleton.pose(frame, world) : null };
+    return { model: this, solid, clear: clear.sort((a, b) => b.away - a.away), pose: this.skinned ? this.skeleton.pose(frame, world) : null };
   }
 
-  draw({ solid, clear, pose }, camera, light, width) {
+  // Draws the solid things or the see-through ones of a list.
+  draw({ solid, clear, pose }, see, camera, light, width) {
     const gl = this.gl, at = this.at;
     gl.useProgram(this.program);
     gl.bindVertexArray(this.array);
@@ -348,10 +357,10 @@ class Effects {
       gl.bindTexture(gl.TEXTURE_2D, item.texture);
       gl.drawElements(gl.TRIANGLES, draw.count, gl.UNSIGNED_INT, draw.start * 4);
     };
-    for (const item of solid) { if (item.material.outline) paint(item, width); paint(item, 0); }
+    if (!see) for (const item of solid) { if (item.material.outline) paint(item, width); paint(item, 0); }
     gl.enable(gl.BLEND);
     gl.depthMask(false);
-    for (const item of clear) {
+    if (see) for (const item of clear) {
       const { kind } = item.material;
       gl.blendEquation(kind === "sub" ? gl.FUNC_REVERSE_SUBTRACT : gl.FUNC_ADD);
       // The picture itself stays solid.
@@ -366,6 +375,41 @@ class Effects {
   }
 }
 
+// The ground and the sky, which the script puts into the scene and moves.
+class Scenery {
+  constructor(gl, data, program) {
+    this.models = data.models.map(model => new Effects(gl, model, program));
+    this.things = data.things.map(({ steps, pieces }) => ({ steps, pieces: pieces.map(([model, spots]) =>
+      [this.models[model], spots.map(s => s && { at: compose(s.size, angles(s.turn), s.place), tint: s.tint })]) }));
+    this.missing = this.models.reduce((sum, m) => sum + m.missing, 0);
+  }
+
+  free() { this.models.forEach(m => m.free()); }
+
+  // How a thing is in a frame. Changes can take some frames.
+  state(steps, frame) {
+    const now = {};
+    for (const [start, name, value, fade] of steps) {
+      if (start > frame) continue;
+      const part = fade > 0 && now[name] ? Math.min(1, (frame - start) / fade) : 1;
+      now[name] = part < 1 ? value.map((v, k) => now[name][k] + (v - now[name][k]) * part) : value;
+    }
+    return now;
+  }
+
+  lists(frame, eye) {
+    const out = [];
+    for (const { steps, pieces } of this.things) {
+      const { place, turn, size, shown } = this.state(steps, frame);
+      if (!shown) continue;
+      const whole = compose(size, angles(turn), place);
+      for (const [model, spots] of pieces) for (const spot of spots)
+        out.push(model.list(frame % model.frames, eye, spot ? multiply(whole, spot.at) : whole, spot ? spot.tint : undefined));
+    }
+    return out;
+  }
+}
+
 // Whether a matrix mirrors, which turns front into back.
 const flips = m => m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]) < 0;
 
@@ -376,7 +420,7 @@ class Viewer {
     if (!gl) throw new Error("This browser cannot show 3D models (WebGL 2 is off).");
     Object.assign(this, makeProgram(gl, VERTEX_SHADER, PIXEL_SHADER, ["position", "normal", "uv", "weights", "bones"]));
     gl.useProgram(this.program);
-    this.effects = null; this.alone = false;
+    this.effects = null; this.scenery = null; this.alone = false;
     this.buffers = Array.from({ length: 6 }, () => gl.createBuffer());
     this.pose = jointTexture(gl);
     gl.uniform1i(this.at.joints, 1);
@@ -451,6 +495,7 @@ class Viewer {
     this.matrices = null;
     this.camera = null; this.along = [0, 0, 0]; this.alone = false;
     this.setEffects(null);
+    this.setScenery(null);
     this.shaped = "[]";
     const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
     for (let i = 0; i < spots.length; i++) { const k = i % 3; low[k] = Math.min(low[k], spots[i]); high[k] = Math.max(high[k], spots[i]); }
@@ -478,8 +523,17 @@ class Viewer {
   setEffects(data) {
     if (this.effects) this.effects.free();
     this.effects = null;
-    if (data) this.effects = new Effects(this.gl, data);
+    if (data) this.effects = new Effects(this.gl, data, this.paint());
   }
+
+  // The ground and the sky from the server, or null.
+  setScenery(data) {
+    if (this.scenery) this.scenery.free();
+    this.scenery = null;
+    if (data && data.things.length) this.scenery = new Scenery(this.gl, data, this.paint());
+  }
+
+  paint() { return this.painter = this.painter || makeProgram(this.gl, EFFECT_VERTEX, EFFECT_PIXEL, ["position", "normal", "uv", "weights", "bones", "tint"]); }
 
   showFrame(frame) {
     const gl = this.gl, skeleton = this.skeleton;
@@ -562,13 +616,14 @@ class Viewer {
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     gl.viewport(0, 0, w, h);
     const effects = !width && this.effects && this.frame < this.effects.frames ? this.effects : null;
+    const scenery = !width && this.scenery;
     // Light can only be added to something dark.
-    gl.clearColor(...(effects ? [.11, .11, .15, 1] : [0, 0, 0, 0]));
+    gl.clearColor(...(effects || scenery ? [.11, .11, .15, 1] : [0, 0, 0, 0]));
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!this.model) return;
     let lens = 4, half = this.reach / this.zoom, rotate, view;
     const away = half * lens;
-    let near = away * .02 + .001, far = away + this.reach * 8;
+    let near = away * .02 + .001, far = away + (scenery ? 1000 : this.reach * 8);
     const cy = Math.cos(this.turn), sy = Math.sin(this.turn), cx = Math.cos(this.tilt), sx = Math.sin(this.tilt);
     // Turn around the up axis, tilt, then step back.
     rotate = [cy, sx * sy, -cx * sy, 0, 0, cx, sx, 0, sy, -sx * cy, cx * cy, 0, 0, 0, 0, 1];
@@ -611,9 +666,12 @@ class Viewer {
         gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, part.start * 4);
       }
     }
-    if (effects) {
+    if (effects || scenery) {
       const eye = [0, 1, 2].map(k => -(view[k * 4] * view[12] + view[k * 4 + 1] * view[13] + view[k * 4 + 2] * view[14]));
-      effects.draw(effects.list(this.frame, eye), whole, sun, Math.min(half, this.reach * .5) * .006);
+      const lists = scenery ? scenery.lists(this.frame, eye) : [];
+      if (effects) lists.push(effects.list(this.frame, eye));
+      for (const see of [false, true]) for (const list of lists)
+        if ((see ? list.clear : list.solid).length) list.model.draw(list, see, whole, sun, Math.min(half, this.reach * .5) * .006);
       gl.cullFace(gl.BACK);
     }
   }

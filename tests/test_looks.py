@@ -4,7 +4,7 @@ import random
 import struct
 import unittest
 
-from d7cc import archive, game as g, looks, motion, texture
+from d7cc import archive, game as g, looks, motion, scenery, script, sound, stage, texture
 from d7cc.archive import AssetError
 from d7cc.model import Model
 from tests import fake
@@ -28,6 +28,72 @@ class Files(unittest.TestCase):
                     make(4, b"\xe0", 5), make(9, b"", 1 << 31)):
             with self.assertRaises(AssetError):
                 archive.unpack(bad)
+
+
+class Scripts(unittest.TestCase):
+    def follow(self, body, before=""):
+        calls = []
+
+        def host(name, given):
+            calls.append((name, *(v.label if isinstance(v, script.Unknown) else v for v in given)))
+            return script.Unknown()
+        text = "%s\nlocal m = {}\nfunction m.main(arg)\n%s\nend\nreturn m" % (before, body)
+        self.assertTrue(script.follow(text.encode(), host))
+        return calls
+
+    def test_language(self):
+        self.assertEqual(self.follow("A(1 + 2 * 3 ^ 2, -2 ^ 2, 7 // 2, 7 % 4, 1 .. 2, 0x10, not nil, 'a\\'b')"),
+                         [("A", 19, -4, 3, 3, "12", 16, True, "a'b")])
+        self.assertEqual(self.follow("local t = {1, 2, x = 5, [9] = 6}; A(#t, t.x, t[9], t.y); t[3] = 1; A(#t)"),
+                         [("A", 2, 5, 6, None), ("A", 3)])
+        self.assertEqual(self.follow("for i = 3, 1, -1 do if i == 1 then break end A(i) end"), [("A", 3), ("A", 2)])
+        self.assertEqual(self.follow("for k, v in pairs({b = 1}) do A(k, v) end for _, v in ipairs({4, 5}) do A(v) end"),
+                         [("A", "b", 1), ("A", 4), ("A", 5)])
+        self.assertEqual(self.follow("local n = 0 repeat n = n + 1 until n > 2 while n < 5 do n = n + 1 end A(n)"), [("A", 5)])
+        self.assertEqual(self.follow("A(f(1, 2, 3))", "local function f(a, ...) return a, ... end"), [("A", 1, 2, 3)])
+        self.assertEqual(self.follow("local ok, x = pcall(function() return 4 end) A(ok, x, count)", "count = 2"), [("A", True, 4, 2)])
+
+    def test_unknown_things(self):
+        self.assertEqual(self.follow("if Ask() == 3 then A() elseif Ask() ~= nil then B(arg.actor, #arg.target) end"),
+                         [("Ask",), ("Ask",), ("B", "arg.actor", 1)])
+        self.assertEqual(self.follow("for i = 1, Ask() do A(i) end for k in Ask() do A(k) end"),
+                         [("Ask",), ("A", 1), ("Ask",), ("A", "")])
+        self.assertEqual(self.follow("A(Ask() + 1, SOME_NAME, rawget(_G, 'OTHER'))"), [("Ask",), ("A", "", "SOME_NAME", "OTHER")])
+
+    def test_never_ending(self):
+        self.assertEqual(self.follow("A() while true do end B()"), [("A",)])
+        self.assertEqual(self.follow("A() f() B()", "function f() return f() end"), [("A",)])
+        for bad in (b"", b"local", b"x = = 1", b"return {}", b"end", b"\x1bLua", b"\x1bLuaR" + bytes(90), b"(" * 5000):
+            self.assertFalse(script.follow(bad, lambda *_: None))
+
+    def test_compiled(self):
+        # m = {}; function m.main(arg) for i = 1, #arg.target do A(i, 2.5) end end; return m
+        size, line = lambda n: struct.pack("<i", n), bytes(8)
+        name = lambda value: bytes([4, len(value) + 1]) + value
+        code = lambda *words: size(len(words)) + struct.pack("<%dI" % len(words), *words)
+        abc = lambda op, a, b=0, c=0: op | a << 6 | c << 14 | b << 23
+        jump = lambda op, a, by: op | a << 6 | (by + 131071) << 14
+        constant = 256
+        main = (b"\0" + line + bytes([1, 0, 8])
+                + code(abc(1, 1), abc(7, 2, 0, constant + 1), abc(28, 2, 2), abc(1, 3), jump(40, 1, 4),
+                       abc(6, 5, 0, constant + 2), abc(0, 6, 4), 1 | 7 << 6 | 3 << 14, abc(36, 5, 3, 1), jump(39, 1, -5), abc(38, 0, 1))
+                + size(4) + b"\x13" + struct.pack("<q", 1) + name(b"target") + name(b"A") + b"\x03" + struct.pack("<d", 2.5)
+                + size(1) + b"\0\0" + size(0) + size(0) + size(0) + size(0))
+        data = (script.CodeReader.HEAD + b"\1" + b"\0" + line + bytes([0, 2, 2])
+                + code(abc(11, 0), abc(44, 1), abc(10, 0, constant, 1), abc(38, 0, 2)) + size(1) + name(b"main")
+                + size(1) + b"\1\0" + size(1) + main + size(0) + size(0) + size(0))
+        calls = []
+        self.assertTrue(script.follow(data, lambda *call: calls.append(call)))
+        self.assertEqual(calls, [("A", [1, 2.5])])
+        self.assertFalse(script.follow(data[:-40], lambda *_: None))
+
+    def test_two_scenes(self):
+        rows = [{"id": n, "enumName": name} for n, name in ((1, "ACT_A_1"), (2, "ACT_A_2"), (3, "ACT_B"))]
+        text = (b"function main(arg) ModelReady(ACT_B) ModelAddModel(arg.actor, SLOT, 'A', 0, ACT_A_1) ModelFrameWait(arg.actor, 9) SePlay(1) "
+                b"ModelAnimeEndWait(arg.actor) SePlay(2) ModelAddModel(arg.actor, SLOT, 'B', 0, 3) SePlay(3) end")
+        ids = lambda row, part: [(s["frame"], s["ids"]) for s in stage.read(text, rows, row, part).sounds]
+        self.assertEqual((ids(rows[0], 0), ids(rows[1], 0), ids(rows[2], 1)), ([(9, [1])], [(9, [1])], [(0, [3])]))
+        self.assertIsNone(stage.read(b"nothing", rows, rows[0], 0))
 
 
 class Colors(unittest.TestCase):
@@ -245,6 +311,61 @@ class Looks(Case):
         for ident in ("500.9", "x", None, 501, 10000):
             with self.assertRaisesRegex(g.CreatorError, "no scene of its own"):
                 self.game.effects(self.spec(), ident)
+
+    def test_scenery(self):
+        read = lambda text, kind="f": struct.unpack("<%d%s" % (len(base64.b64decode(text)) // struct.calcsize(kind), kind),
+                                                    base64.b64decode(text))
+        out = self.game.scenery(self.spec(1011), "503.0")
+        self.assertEqual((out["known"], out["missing"]), (True, ["2 pieces of test.ced"]))  # a box and the lost model
+        ground, sky = out["things"]
+        self.assertEqual(ground["steps"][-3:], [[0, "shown", True, 0], [0, "place", [-7.5, -1, 0], 0], [2, "place", [0, 0, 4], 10]])
+        self.assertEqual([(n, len(spots)) for n, spots in ground["pieces"]], [(0, 1), (1, 2)])
+        self.assertEqual(ground["pieces"][1][1][1], {"place": [2, 0, 0], "turn": [0, 90, 0], "size": [2, 2, 2], "tint": [1, .5, 1]})
+        flat = out["models"][0]
+        self.assertEqual((flat["missing"], flat["materials"][0]["texture"], len(flat["draws"])), (0, 0, 1))
+        spots = read(flat["positions"])
+        corners = [spots[k:k + 3] for k in range(0, len(spots), 3)]
+        # Two tops, 3 + 3 sides of the higher and the lower cell and one toward the hole, then the wall
+        self.assertEqual(corners[:4], [(0, 2, 0), (0, 2, 1), (1, 2, 1), (1, 2, 0)])
+        self.assertIn([(1, 2, 1), (1, 1, 1), (1, 1, 0), (1, 2, 0)], [corners[k:k + 4] for k in range(0, len(corners), 4)])
+        self.assertEqual(len(corners), 4 * (2 + 4 + 3 + 1))
+        self.assertEqual([[round(v, 3) + 0 for v in c] for c in corners[-4:]], [[2, 2, 0], [2, 0, 0], [-2, 0, 0], [-2, 2, 0]])
+        # Every triangle faces the way of its normals.
+        normals, order = read(flat["normals"]), read(flat["indices"], "I")
+        for k in range(0, len(order), 3):
+            a, b, c = (corners[n] for n in order[k:k + 3])
+            one, two = [q - p for p, q in zip(a, b)], [q - p for p, q in zip(a, c)]
+            cross = [one[1] * two[2] - one[2] * two[1], one[2] * two[0] - one[0] * two[2], one[0] * two[1] - one[1] * two[0]]
+            self.assertGreater(sum(x * y for x, y in zip(cross, normals[order[k] * 3:])), .5)
+        model, = sky["pieces"]
+        self.assertEqual({m["glow"] for m in out["models"][model[0]]["materials"]}, {1})
+        # The stand-in gets the second picture of the row.
+        self.assertIsNotNone(out["models"][model[0]]["materials"][2]["texture"])
+        self.assertEqual(self.game.effects(self.spec(1011), "503.0")["switches"], [[0, 2, False]])
+        self.assertEqual(self.game.scenery(self.spec(1011), "501.0"), {"known": False, "things": [], "models": [], "missing": []})
+        for bad in (b"", fake.battle_map()[:300], b"DISGAEA6MAPVER10" + b"MATERIAL" + b"\xff" * 4, fake.battle_map()[:-20]):
+            files = type("Files", (), {"read": lambda self, name: bad})()
+            with self.assertRaises(AssetError):
+                scenery.read_map(files, "x.ced")
+
+    def test_sounds(self):
+        out = self.game.heard(self.spec(1011), "503.0")
+        self.assertEqual((out["known"], out["missing"]), (True, 0))
+        humming, words, shout = out["sounds"]
+        self.assertEqual(humming, {"frame": 0, "kind": "se", "ids": [5], "volume": .5, "pitch": 1.25, "later": [[2, 0, 30]]})
+        self.assertEqual((words["frame"], words["kind"], words["ids"], words["volume"]), (2, "voice", [8], 1.5))
+        self.assertEqual((shout["frame"], shout["kind"], shout["ids"]), (2, "voice", [20]))  # 21 has no file, 22 is someone else's
+        self.assertEqual(self.game.heard(self.spec(1011), "501.0"), {"known": False, "sounds": [], "missing": 0})
+        self.assertEqual(self.game.sound("se", 5, "en"), struct.pack("<f", 1) + b"OggS made up")
+        self.assertEqual(self.game.sound("voice", 8, "jp")[:4], struct.pack("<f", .5))
+        self.assertEqual(self.game.sound("voice", 8, "en")[:4], struct.pack("<f", .5))  # Japanese only
+        self.assertEqual(self.game.sound("voice", 20, "jp")[:4], struct.pack("<f", .8))
+        for wrong in (("se", 6, "jp"), ("voice", 7, "jp"), ("other", 5, "jp"), ("se", 5, "../en")):
+            with self.assertRaises(g.CreatorError):
+                self.game.sound(*wrong)
+        for bad in (b"", fake.sound()[:-1], fake.sound(b"what")):
+            with self.assertRaises(AssetError):
+                sound.read(bad, 1)
 
     def test_large_effect_textures(self):
         kind, levels = texture.raw_levels(fake.paint(fake.RED, fake.BLUE), 8)

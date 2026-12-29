@@ -23,7 +23,7 @@ class Server(Case):
         self.addCleanup(link.close)
         link.request(method, path, body if body is None or isinstance(body, str) else json.dumps(body), headers)
         reply = link.getresponse()
-        return reply.status, reply.read().decode("utf-8")
+        return reply.status, reply.read().decode("utf-8", "replace")
 
     def test_whole_flow(self):
         status, text = self.ask("GET", "/api/data")
@@ -41,6 +41,9 @@ class Server(Case):
         scene = json.loads(self.ask("POST", "/api/effects", {"spec": spec, "move": "501.0"})[1])
         self.assertEqual(len(scene["draws"]), 2)
         self.assertEqual(self.ask("POST", "/api/effects", {"spec": spec})[0], 400)
+        self.assertFalse(json.loads(self.ask("POST", "/api/scenery", {"spec": spec, "move": "501.0"})[1])["known"])
+        self.assertFalse(json.loads(self.ask("POST", "/api/sounds", {"spec": spec, "move": "501.0"})[1])["known"])
+        self.assertEqual(self.ask("GET", "/api/sound?kind=se&id=5&lang=jp"), (200, "\0\0\ufffd?OggS made up"))
         status, text = self.ask("GET", "/api/image?id=12000&kind=portrait")
         self.assertEqual((status, "missing" in text), (400, True))
         self.assertEqual(self.ask("POST", "/api/remove", {"id": 12000})[0], 200)
@@ -62,6 +65,8 @@ class Server(Case):
         self.assertEqual(self.ask("GET", "/api/template?base=x")[0], 400)
         self.assertEqual(self.ask("GET", "/api/image?id=1")[0], 400)
         self.assertEqual(self.ask("GET", "/look.js")[0], 200)
+        self.assertEqual(self.ask("GET", "/sound.js")[0], 200)
+        self.assertEqual(self.ask("GET", "/api/sound?kind=se&id=x&lang=jp")[0], 400)
         self.assertIn(self.app.token, self.ask("GET", "/")[1])
 
 

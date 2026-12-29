@@ -230,6 +230,25 @@ def _act(r):
     return out
 
 
+def _se(r):
+    out = {"ID": r.i32(), "enumName": r.text()}
+    r.fixed(4)
+    return {**out, "fileName": r.text(), "folderName": r.text(), "volume": r.i32()}
+
+
+def _voice(r):
+    out = {"ID": r.i32(), "enumName": r.text()}
+    r.fixed(3)
+    out.update(voiceId=r.i32(), volume=r.i32(), volumeEn=r.i32())
+    r.fixed(2)
+    out["types"] = [n for n, on in enumerate(r.fixed(42)) if on]  # when the game uses the line
+    return out
+
+
+def _voicetype(r):
+    return {"ID": r.i32(), "enumName": r.text()}
+
+
 # table name -> (row reader, whether the reader covers the whole row)
 READERS = {
     "character": (_character, True),
@@ -242,11 +261,13 @@ READERS = {
     "act": (_act, False),
     "wish": (_wish, False),
 }
+# Only read when a skill is shown with its sounds
+SOUND_READERS = {"se": (_se, False), "voice": (_voice, False), "voicetype": (_voicetype, False)}
 
 
 def parse(table, data):
     """Return {ID: row} for one table."""
-    read, whole = READERS[table]
+    read, whole = {**READERS, **SOUND_READERS}[table]
     out = {}
     try:
         for index, raw in enumerate(split_rows(data)):

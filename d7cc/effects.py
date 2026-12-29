@@ -23,10 +23,11 @@ CHANGES = {"p_transparency": "clear", "p_uvOffset-0": "offset0", "p_uvOffset-1":
 # Stand-ins for the ground and the sky of the battle map. The game hides or repaints them.
 STAND_IN = re.compile(r"_000000_default_", re.I)
 MAX_TEXTURE = 512
+STILL = {"frames": 1, "tracks": [], "keys": "", "shown": [], "showing": "", "faces": [], "strengths": ""}
 FULL = (12, 4, 12, 4, 8, 4)  # position, color, normal, uv, weights, bones
 
 
-def _pack(data):
+def pack(data):
     return base64.b64encode(data).decode("ascii")
 
 
@@ -45,24 +46,44 @@ def _material(material):
             "color": first(b"p_surfaceColor", 3), "glow": first(b"p_emissive", 1)[0], "changes": {}}, texture
 
 
-def read(assets, model_file, move_file):
-    """Everything the page needs to draw the effects of one scene."""
+def packed(textures):
+    return [{"kind": kind, "levels": [[w, h, pack(d)] for w, h, d in levels]} for kind, levels in textures]
+
+
+def read(assets, model_file, move_file, picture=None, nodes=()):
+    """Everything the page needs to draw the effects of one scene.
+
+    picture: the path of a picture to use instead of a stand-in or, if the model has only one, of that.
+    nodes: [frame, path or name of a node, whether to show it] from the script.
+    """
     try:
-        return _read(assets, model_file.replace("\\", "/"), move_file)
+        return _read(assets, model_file.replace("\\", "/"), move_file, picture, nodes)
     except DAMAGE:
         raise AssetError("these effects have a layout the tool does not know") from None
 
 
-def _read(assets, model_file, move_file):
+def _switches(nodes, paths):
+    exact = {path: n for n, path in enumerate(paths)}
+    loose = {path.rsplit("|", 1)[-1]: n for path, n in reversed(list(exact.items()))}
+    found = ((frame, exact.get(path, loose.get(path)), shown) for frame, path, shown in nodes)
+    return [[frame, node, shown] for frame, node, shown in found if node is not None]
+
+
+def _read(assets, model_file, move_file, picture, nodes):
     model = Model(unpack(assets.read(model_file))[1], scene=True)
-    data = unpack(assets.read(move_file))[1]
-    move = motion.read_move(data, motion.paths(model.nodes), [])
-    changes = motion.read_changes(data, move["frames"])
+    move, changes, paths = STILL, {}, motion.paths(model.nodes)
+    if move_file:
+        data = unpack(assets.read(move_file))[1]
+        move = motion.read_move(data, paths, [])
+        changes = motion.read_changes(data, move["frames"])
     materials, textures, numbers, missing, kept = [], [], {}, set(), []
     used = {draw[2] for draw in model.draws}
     for number, raw in enumerate(model.materials):
         material, name = _material(raw)
-        path = posixpath.normpath(posixpath.join(posixpath.dirname(model_file), name)).lower()
+        if picture and (len(used) == 1 or STAND_IN.search(name)):
+            path, name = picture.replace("\\", "/").lower(), picture
+        else:
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(model_file), name)).lower()
         ready = number in used and bool(name) and not STAND_IN.search(name)
         if ready and path not in numbers:
             numbers[path] = None
@@ -75,7 +96,7 @@ def _read(assets, model_file, move_file):
         if material["texture"] is not None:
             for (owner, value), keys in changes.items():
                 if owner == raw["name"] and value in CHANGES:
-                    material["changes"][CHANGES[value]] = _pack(keys)
+                    material["changes"][CHANGES[value]] = pack(keys)
         kept.append(material["texture"] is not None)
         materials.append(material)
     streams, indices, draws, first = [[] for _ in FULL], array("I"), [], 0
@@ -98,10 +119,10 @@ def _read(assets, model_file, move_file):
     if not any(streams[4]):
         streams[4] = streams[5] = b""
     skeleton = {"parents": [n[1] for n in model.nodes], "joints": [n[2] for n in model.nodes],
-                "rest": _pack(b"".join(struct.pack("<14f", *n[3]) for n in model.nodes)),
-                "binds": _pack(b"".join(struct.pack("<16f", *m) for m in model.binds)), "head": -1, "root": 0}
+                "rest": pack(b"".join(struct.pack("<14f", *n[3]) for n in model.nodes)),
+                "binds": pack(b"".join(struct.pack("<16f", *m) for m in model.binds)), "head": -1, "root": 0}
     names = ("positions", "colors", "normals", "uvs", "weights", "bones")
-    return {**dict(zip(names, map(_pack, streams))), "indices": _pack(indices.tobytes()), "draws": draws,
-            "materials": materials, "skeleton": skeleton, "missing": len(missing),
+    return {**dict(zip(names, map(pack, streams))), "indices": pack(indices.tobytes()), "draws": draws,
+            "materials": materials, "skeleton": skeleton, "missing": len(missing), "switches": _switches(nodes, paths),
             "move": {key: move[key] for key in ("frames", "tracks", "keys", "shown", "showing", "faces", "strengths")},
-            "textures": [{"kind": kind, "levels": [[w, h, _pack(d)] for w, h, d in levels]} for kind, levels in textures]}
+            "textures": packed(textures)}

@@ -3,6 +3,7 @@ const token = document.querySelector("meta[name=d7cc-token]").content;
 const view = document.getElementById("view");
 const messageBox = document.getElementById("message");
 let data = null, state = null, dirty = false, messageTimer, viewer = null;
+let soundVolume = .6, voiceLanguage = "jp";  // kept while the page is open
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -19,6 +20,7 @@ async function api(path, body) {
   let response;
   try { response = await fetch(path, options); }
   catch { throw new Error("The tool is not running any more. Start it again, then reload this page."); }
+  if (response.headers.get("Content-Type") === "application/octet-stream") return new Uint8Array(await response.arrayBuffer());
   const result = await response.json();
   if (!response.ok) throw new Error(result.error);
   return result;
@@ -185,8 +187,7 @@ function lookSection(spec, colors, touch) {
 
   // ---- animations
   const cache = new Map();
-  let effectsOf = null;
-  let wanted = null, move = null, time = 0, playing = false, last = 0, ticket = 0;
+  let wanted = null, move = null, time = 0, heard = -1, playing = false, last = 0, ticket = 0;
   const pick = el("select", { "aria-label": "Move", onchange: e => { wanted = e.target.value || null; showMove(true); } });
   const playButton = el("button", { type: "button", className: "quiet play", disabled: true, onclick: () => play(!playing) }, "Play");
   const bar = el("input", { type: "range", min: 0, max: 0, step: 1, value: 0, disabled: true, "aria-label": "Frame",
@@ -199,10 +200,13 @@ function lookSection(spec, colors, touch) {
     count.textContent = move ? `${Math.floor(time) + 1} / ${move.frames}` : "";
   };
   const tick = now => {
-    if (!playing || !canvas.isConnected || !viewer) { playing = false; return; }
-    time = (time + Math.min(now - last, 250) / 1000 * move.rate) % move.frames;
+    if (!playing || !canvas.isConnected || !viewer) { playing = false; sounds.stop(); return; }
+    time += Math.min(now - last, 250) / 1000 * move.rate;
+    if (time >= move.frames) { sounds.pass(heard, move.frames, move.rate); heard = -1; time %= move.frames; }
     last = now;
     viewer.showFrame(Math.floor(time));
+    sounds.pass(heard, Math.floor(time), move.rate);
+    heard = Math.floor(time);
     label();
     requestAnimationFrame(tick);
   };
@@ -210,7 +214,8 @@ function lookSection(spec, colors, touch) {
     const start = on && move && !playing;
     playing = Boolean(on && move);
     playButton.textContent = playing ? "Pause" : "Play";
-    if (start) { last = performance.now(); requestAnimationFrame(tick); }
+    if (!playing) sounds.stop();
+    if (start) { last = performance.now(); heard = Math.floor(time) - 1; requestAnimationFrame(tick); }
   };
   const showMove = async start => {
     const turn = ++ticket, run = start || playing, body = `${bodyId()} ${wanted}`, keep = start ? null : time;
@@ -235,38 +240,70 @@ function lookSection(spec, colors, touch) {
     bar.disabled = playButton.disabled = !move;
     viewer.setMove(move);
     drawCamera();
-    await loadEffects(turn, body);
+    await Promise.all(extras.map(extra => extra.load(turn, body)));
     if (turn !== ticket || !canvas.isConnected) return;
     viewer.showFrame(Math.floor(time));
     label();
     play(run);
   };
-  // Effects come after the move, and only when they are wanted.
-  const loadEffects = async (turn, body) => {
-    const has = Boolean(move && move.scene);
-    effectsLine.hidden = !has;
-    effectsNote.textContent = "";
-    if (!has || !effectsBox.checked) { viewer.setEffects(null); return; }
-    viewer.setEffects(null);
-    effectsNote.textContent = "Loading the effects...";
-    try {
-      if (!effectsOf || effectsOf.body !== body) {
-        const fresh = await api("/api/effects", { spec: { base: spec.base, color: spec.color, look }, move: wanted });
-        if (turn !== ticket || !canvas.isConnected) return;
-        effectsOf = { body, fresh };
-      }
-      viewer.setEffects(effectsOf.fresh);
-      const { missing } = viewer.effects;
-      effectsNote.textContent = missing ? `${missing} picture${missing > 1 ? "s" : ""} of this scene could not be found, so a few effects are left out.` : "";
-    } catch (error) { if (turn === ticket) effectsNote.textContent = error.message; }
+  // Effects, the background and sounds come after the move, and only when they are wanted.
+  // use(data or null) shows them and gives a note, or nothing.
+  const extra = (title, path, busy, use, more = []) => {
+    let known = null;
+    const load = async (turn, body) => {
+      const has = Boolean(move && move.scene);
+      line.hidden = !has;
+      note.textContent = "";
+      await use(null);
+      if (!has || !box.checked) return;
+      note.textContent = busy;
+      try {
+        if (!known || known.body !== body) {
+          const data = await api(path, { spec: { base: spec.base, color: spec.color, look }, move: wanted });
+          if (turn !== ticket || !canvas.isConnected) return;
+          known = { body, data };
+        }
+        const text = await use(known.data);
+        if (turn === ticket) note.textContent = text || "";
+      } catch (error) { if (turn === ticket) note.textContent = error.message; }
+    };
+    const again = async () => {
+      const turn = ticket;
+      await load(turn, `${bodyId()} ${wanted}`);
+      if (turn === ticket && canvas.isConnected) { viewer.draw(); label(); }
+    };
+    const box = el("input", { type: "checkbox", checked: true, onchange: again });
+    const note = el("p", { className: "soft effects-note" });
+    const line = el("div", { className: "soft choice", hidden: true }, el("label", {}, box, ` ${title}`), ...more, note);
+    return { line, load, again };
   };
-  const effectsBox = el("input", { type: "checkbox", checked: true, onchange: async () => {
-    const turn = ticket;
-    await loadEffects(turn, `${bodyId()} ${wanted}`);
-    if (turn === ticket && canvas.isConnected) { viewer.draw(); label(); }
-  } });
-  const effectsNote = el("p", { className: "soft effects-note" });
-  const effectsLine = el("label", { className: "soft choice", hidden: true }, effectsBox, " Show effects and props (never part of your pictures)");
+  const pictures = count => `${count} picture${count > 1 ? "s" : ""}`;
+  const effects = extra("Show effects and props (never part of your pictures)", "/api/effects", "Loading the effects...", data => {
+    viewer.setEffects(data);
+    const lost = data && viewer.effects.missing;
+    return lost && `${pictures(lost)} of this scene could not be found, so a few effects are left out.`;
+  });
+  const scenery = extra("Show the ground and the sky (never part of your pictures)", "/api/scenery", "Loading the background...", data => {
+    viewer.setScenery(data);
+    if (!data) return "";
+    if (!data.known) return "The script of this skill could not be followed, so its background is not known.";
+    const lost = viewer.scenery ? viewer.scenery.missing : 0;
+    const missing = data.missing.concat(lost ? [pictures(lost)] : []);
+    return missing.length ? `Not found in the game files: ${missing.join(", ")}.` : data.things.length ? "" : "This skill has no background of its own.";
+  });
+  const sounds = new Sounds((kind, id, language) => api(`/api/sound?kind=${kind}&id=${id}&lang=${language}`));
+  sounds.setVolume(soundVolume);
+  const language = el("select", { "aria-label": "Voices", onchange: () => { voiceLanguage = language.value; audio.again(); } },
+    ...[["jp", "Japanese voices"], ["en", "English voices"]].map(([value, title]) => el("option", { value, selected: value === voiceLanguage }, title)));
+  const volume = el("input", { type: "range", min: 0, max: 1, step: .05, value: soundVolume, "aria-label": "Volume",
+    oninput: () => { soundVolume = Number(volume.value); sounds.setVolume(soundVolume); } });
+  const audio = extra("Play the sounds", "/api/sounds", "Loading the sounds...", async data => {
+    if (!data) return sounds.clear();
+    if (!data.known) return "The script of this skill could not be followed, so its sounds are not known.";
+    const lost = await sounds.load(data.sounds, voiceLanguage) + data.missing;
+    return lost && `${lost} sound${lost > 1 ? "s" : ""} of this skill could not be found or played.`;
+  }, [" ", volume, " ", language]);
+  const extras = [effects, scenery, audio];
   const camera = el("input", { type: "checkbox", checked: true, onchange: () => { drawCamera(); viewer.draw(); label(); } });
   const away = el("p", { className: "away", hidden: true }, "The character is not in this shot.");
   const cameraLine = el("label", { className: "soft choice", hidden: true }, camera, " Use the skill's camera (untick to look around yourself)");
@@ -399,7 +436,7 @@ function lookSection(spec, colors, touch) {
   const view = kind => el("button", { type: "button", className: "quiet", onclick: () => { if (!model) return; camera.checked = false; drawCamera(); viewer.look(kind); label(); } }, kind === "face" ? "Face" : "Whole body");
   const node = el("section", {}, el("h3", {}, "Look"), el("div", { className: "look" },
     el("div", {}, stage,
-      el("div", { className: "moves" }, pick, playButton, bar, count), cameraLine, effectsLine, effectsNote, moveNote,
+      el("div", { className: "moves" }, pick, playButton, bar, count), cameraLine, ...extras.map(e => e.line), moveNote,
       el("div", { className: "row", style: "margin-top:8px" }, view("body"), view("face"), el("span", { className: "soft" }, "Drag to turn, scroll to zoom, Shift and drag to move."))),
     el("div", {},
       el("div", { className: "two" }, el("label", { className: "field" }, "Color set from the game", color), el("label", { className: "field" }, "Size (%)", size)),

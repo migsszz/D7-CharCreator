@@ -9,7 +9,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from . import effects, looks, motion, tables, texture
+from . import effects, looks, motion, scenery, sound, stage, tables, texture
 from .archive import AssetError, Assets, pack, unpack
 from .tables import LANGS
 
@@ -294,6 +294,7 @@ class Game:
         self.assets = Assets(self.folder, self._mods(), skip=(MOD,))
         self.sources = OrderedDict()
         self.scenes = None
+        self.sounds = None
 
     def _mods(self):
         """Mods that are switched on, in loading order. Without a list the loader loads all."""
@@ -594,10 +595,10 @@ class Game:
             return [], "The animations of this body cannot be shown: %s." % str(error).rstrip(".")
 
     def _scenes(self, body, skill):
-        """(model rows of the scenes of a skill for this body, whether they were only guessed)."""
+        """(model rows of the scenes of a skill for this body, whether they were only guessed, script)."""
         row = self.tables["act"].get(skill)
         if not row:
-            return [], False
+            return [], False, None
         if self.scenes is None:
             self.scenes = [m for m in self.tables["model"].values() if m["enumName"].startswith("MODEL_ANIME_ACT")]
         info = self.tables["modelinfo"].get(body["modelID"])
@@ -609,8 +610,8 @@ class Game:
             rows = [r for r in motion.fitting(rows, info["modelType"] if info else 0)
                     if self.assets.has(r["animeFileName"])]
             if rows:
-                return rows, guessed
-        return [], False
+                return rows, guessed, script
+        return [], False, None
 
     def skills(self, spec, wanted):
         """For the list of moves: the skills with their scenes. Those without one have no id."""
@@ -620,30 +621,127 @@ class Game:
             if skill not in self.tables["act"]:
                 continue
             name = tables.clean(self.tables["act"][skill]["name"]["en"]) or "Skill %d" % skill
-            rows, guessed = self._scenes(body, skill)
+            rows, guessed, _ = self._scenes(body, skill)
             for part in range(max(1, len(rows))):
                 out.append({"id": "%d.%d" % (skill, part) if rows else None, "guessed": guessed,
                             "name": name + (" (part %d)" % (part + 1) if len(rows) > 1 else "")})
         return out
 
     def _scene(self, body, ident):
-        """The model row of a skill scene. ident: "skill.part"."""
-        found = part = None
+        """(model row, script, part) of a skill scene. ident: "skill.part"."""
+        found = part = script = None
         if isinstance(ident, str) and re.fullmatch(r"\d{1,9}\.\d{1,3}", ident):
             skill, part = map(int, ident.split("."))
-            found = self._scenes(body, skill)[0]
+            found, _, script = self._scenes(body, skill)
         if not found or part >= len(found):
             raise CreatorError("This skill has no scene of its own.")
-        return found[part]
+        return found[part], script, part
+
+    def _stage(self, spec, ident):
+        """(model row of a scene, what its script does during it or None)."""
+        base, look, _, _ = self._shown(spec)
+        row, script, part = self._scene(self._body(base, look), ident)
+        try:
+            for data in motion.scripts(self.assets, script):
+                found = stage.read(data, self.scenes, row, part)
+                if found:
+                    return row, found
+        except AssetError:
+            pass
+        return row, None
 
     def effects(self, spec, ident):
         """The effects and props of a skill scene."""
-        base, look, _, _ = self._shown(spec)
-        row = self._scene(self._body(base, look), ident)
+        row, acts = self._stage(spec, ident)
         try:
-            return effects.read(self.assets, row["modelFileName"], row["animeFileName"])
+            return effects.read(self.assets, row["modelFileName"], row["animeFileName"], nodes=acts.nodes if acts else ())
         except AssetError as error:
             raise CreatorError("The effects cannot be shown: %s." % str(error).rstrip(".")) from None
+
+    def scenery(self, spec, ident):
+        """The ground and the sky of a skill scene, as far as the script and the files tell."""
+        acts = self._stage(spec, ident)[1]
+        out = {"known": acts is not None, "things": [], "models": [], "missing": []}
+        named = {row["enumName"]: row for row in self.tables["model"].values()} if acts else {}
+        for thing, steps in acts.things.items() if acts else ():
+            row = None
+            if thing.kind == "model":
+                row = named.get(thing.source) or self.tables["model"].get(thing.source)
+            label = thing.source.replace("\\", "/").rsplit("/", 1)[-1] if thing.kind == "map" else \
+                "the sky" if "SPHERE" in (row["enumName"] if row else str(thing.source)) else "a model"
+            try:
+                if thing.kind == "map":
+                    made, lost = scenery.read_map(self.assets, thing.source)
+                    if lost:
+                        out["missing"].append("%d piece%s of %s" % (lost, "s" if lost > 1 else "", label))
+                elif row:
+                    made = [(scenery.read_model(self.assets, row, thing.texture), [None])]
+                else:
+                    raise AssetError("unknown model")
+            except AssetError:
+                out["missing"].append(label)
+                continue
+            first = len(out["models"])
+            out["models"] += [model for model, _ in made]
+            out["things"].append({"steps": steps, "pieces": [[first + n, spots] for n, (_, spots) in enumerate(made)]})
+        out["missing"] = list(dict.fromkeys(out["missing"]))
+        return out
+
+    def _sound_tables(self):
+        with self.lock:
+            if self.sounds is None:
+                try:
+                    self.sounds = {name: tables.parse(name, (self.folder / TABLE_DIR / (name + ".dat")).read_bytes())
+                                   for name in tables.SOUND_READERS}
+                except (FileNotFoundError, tables.TableError):
+                    raise CreatorError("The game's lists of sounds could not be read.") from None
+            return self.sounds
+
+    def heard(self, spec, ident):
+        """The sounds of a skill scene with their frames."""
+        acts = self._stage(spec, ident)[1]
+        if not acts:
+            return {"known": False, "sounds": [], "missing": 0}
+        lists, base = self._sound_tables(), self.tables["character"].get(spec.get("base"))
+        out, missing = [], 0
+        for event in acts.sounds:
+            kind, ids = event["kind"], event["ids"]
+            if kind == "type":
+                kind = "voice"
+                types = {n for n, row in lists["voicetype"].items() if row["enumName"] in ids}
+                ids = [n for n, row in lists["voice"].items()
+                       if base and row["voiceId"] == base["voiceID"] and types & set(row["types"])][:20]
+            ids = [n for n in ids if any(self._sound_file(kind, n, lang)[0] for lang in sound.VOICES)]
+            missing += not ids
+            if ids:
+                out.append({**event, "kind": kind, "ids": ids})
+        return {"known": True, "sounds": out, "missing": missing}
+
+    def _sound_file(self, kind, ident, lang):
+        """(path or None, volume) of a sound effect or a line of a character."""
+        row = self._sound_tables()[kind].get(ident)
+        if kind == "se":
+            path = row["folderName"] + row["fileName"] if row else ""
+        else:
+            path = "data/voice/%s/%08d.nlsd" % (lang, ident)
+        if not path or not self.assets.has(path):
+            return None, 1
+        volume = row["volume" if lang == "jp" or kind == "se" else "volumeEn"] if row else 100
+        return path, min(max(volume, 0), 400) / 100
+
+    def sound(self, kind, ident, lang):
+        """(volume, file) of one sound: Ogg Vorbis or WAV, as the game has it."""
+        if kind not in ("se", "voice") or lang not in sound.VOICES:
+            raise CreatorError("There is no such sound.")
+        path, volume = self._sound_file(kind, ident, lang)
+        if not path:  # some lines exist in one language only
+            path, volume = self._sound_file(kind, ident, next(v for v in sound.VOICES if v != lang))
+        if not path:
+            raise CreatorError("This sound was not found in the game files.")
+        try:
+            return sound.read(self.assets.read(path), volume)
+        except AssetError as error:
+            raise CreatorError("This sound cannot be played: %s." % str(error).rstrip(".")) from None
 
     def move(self, spec, ident):
         """The keys of one move for the body of a spec."""
@@ -651,7 +749,7 @@ class Game:
         body = self._body(base, look)
         scene = isinstance(ident, str)
         if scene:
-            row = self._scene(body, ident)
+            row = self._scene(body, ident)[0]
             move = {"name": tables.clean(self.tables["act"][int(ident.partition(".")[0])]["name"]["en"]), "first": 0,
                     "file": row["animeFileName"]}
         else:

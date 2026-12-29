@@ -10,7 +10,8 @@ from . import game as g
 from .archive import AssetError
 
 WEB = Path(__file__).parent / "web"
-STATIC = {"/app.js": "text/javascript", "/look.js": "text/javascript", "/style.css": "text/css"}
+STATIC = {"/app.js": "text/javascript", "/look.js": "text/javascript", "/sound.js": "text/javascript",
+          "/style.css": "text/css"}
 MAX_BODY = 8 << 20  # room for the pictures
 
 
@@ -71,6 +72,12 @@ class App:
             except (KeyError, ValueError):
                 raise g.CreatorError("There is no such picture.") from None
             return {"data": base64.b64encode(self.need().image(ident, kind)).decode("ascii")}
+        if path == "/api/sound":
+            try:
+                kind, ident, lang = query["kind"][0], int(query["id"][0]), query["lang"][0]
+            except (KeyError, ValueError):
+                raise g.CreatorError("There is no such sound.") from None
+            return self.need().sound(kind, ident, lang)
         return None
 
     # POST
@@ -91,6 +98,10 @@ class App:
             return self.need().move(body.get("spec"), body.get("move"))
         if path == "/api/effects":
             return self.need().effects(body.get("spec"), body.get("move"))
+        if path == "/api/scenery":
+            return self.need().scenery(body.get("spec"), body.get("move"))
+        if path == "/api/sounds":
+            return self.need().heard(body.get("spec"), body.get("move"))
         if path == "/api/remove":
             self.need().remove(body.get("id"))
             return {}
@@ -106,7 +117,7 @@ def make_server(app, port=0):
             if not isinstance(data, bytes):
                 data = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-Type", kind + "; charset=utf-8")
+            self.send_header("Content-Type", kind + ("" if kind.endswith("stream") else "; charset=utf-8"))
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -136,7 +147,7 @@ def make_server(app, port=0):
                 return self.reply(500, {"error": "File problem: %s" % error})
             if result is None:
                 return self.reply(404, {"error": "Not found."})
-            self.reply(200, result)
+            self.reply(200, result, "application/octet-stream" if isinstance(result, bytes) else "application/json")
 
         def do_GET(self):
             url = urlsplit(self.path)

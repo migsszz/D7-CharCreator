@@ -206,6 +206,59 @@ def nmba(tracks, faces=(), frames=3, camera=None, changes=None):
     return b"NMA\0" + bytes(28) + out + chunk(b"EOFC", b"") + bytes(96)
 
 
+def battle_map():
+    """Two cells of ground with a step between them, a hole, a wall, and a prop that is there twice and one that is lost."""
+    texts = b"\0artwork\\act\\common\\glow.tga\0artwork\\act\\FIRE_0301.nma\0artwork\\lost.nma\0"
+    glow, prop, lost = (texts.index(part) for part in (b"artwork\\act\\common", b"artwork\\act\\FIRE", b"artwork\\lost"))
+    cell = lambda z, x, high, change, top: struct.pack("<IhHHh", 1, high, 0, 0, change) \
+        + bytes((z, x, 255, top, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255)) + bytes(14)
+    piece = lambda file, x: struct.pack("<3I6fI3f7I3f5I", 1, 0, 0, x, 0, 0, 0, 90, 0, 0, 2, 2, 2, 0, file, *[0] * 5, 1, .5, 1, *[0] * 5)
+    parts = [(b"TIMELINE", 1, bytes(28)), (b"MATERIAL", 1, struct.pack("<4I", 1, 0, glow, 0) + bytes(76)), (b"POSTFOG", 1, bytes(68)),
+             (b"PRIMPLAN", 1, struct.pack("<3I8fI4f3f3I", 1, 0, 0, 0, 1, 0, -90, 0, 180, 4, 2, 0, 1, .5, .5, .5, 4, 1, 2, 0, 0, 0)),
+             (b"PRIMBOX", 1, bytes(99)), (b"MODEL3D", 3, piece(prop, 1) + piece(prop, 2) + piece(lost, 3)),
+             (b"DIS6GND", 3, cell(0, 0, 30, -10, 0) + cell(0, 1, 10, 0, 0) + cell(0, 2, 10, 0, 255)), (b"STRBUFFS", len(texts), texts)]
+    return b"DISGAEA6MAPVER10" + b"".join(name.ljust(8, b"\0") + i32(count) + body for name, count, body in parts)
+
+
+def sound(body=b"OggS made up", kind=7):
+    return struct.pack("<6I", kind, len(body), 48000, 0, 0, 0) + body
+
+
+SCRIPT = b"""--[[ made up ]]
+local MODEL_ANIME_ACT_FIRE_0301 = 904
+local module = {}
+local function Safe(actor, names)
+  for i = 1, #names do
+    local t = rawget(_G, names[i])
+    if t ~= nil then VoicePlayRandom(actor, t, 1) return end
+  end
+end
+function module.main(arg, waitArg)
+  local map = MapCreate("Map", RENDER_STEP_3D, "data/act/test.ced")
+  ModelReady(MODEL_ANIME_ACT_FIRE_0301)
+  local sky = ModelCreate("sphere", RENDER_STEP_3D, MODEL_SPHERE_SKY)
+  ModelSetTextureIndex(sky, 0, 1)
+  ModelAddModel(arg.actor, MODEL_SLOT_ACT, "Fire", 0, MODEL_ANIME_ACT_FIRE_0301)
+  local pos = ObjectGetPos(arg.actor)
+  ObjectSetPos(map, Vector3Make(pos.x - 7.5, pos.y - 1, pos.z), FadeMake(0))
+  ModelSetNodeVisible(arg.actor, MODEL_SLOT_ACT, "Prop", false, "Effect_Group|Root|Prop")
+  if UnitGetVoiceID(arg.baseTarget[1]) == CHARA_CLASS_BAAL then
+    SePlay(9, 1, 1)
+  else
+    local humming = SePlay(5, 0.5, 1.25)
+    ModelFrameWait(arg.actor, 2)
+    SeSetVolume(humming, 0, FadeMake(30))
+  end
+  VoicePlayRandomList({7, 8}, 1.5)
+  for i = 1, #arg.target do VoicePlayRandom(arg.target[i], VOICE_TYPE_DAMAGE, 1) end
+  Safe(arg.actor, {"VOICE_TYPE_ATTACK1", "VOICE_TYPE_ATTACK2"})
+  ObjectSetPos(map, Vector3Make(0, 0, 4), FadeMake(10))
+  ModelAnimeEndWait(arg.actor)
+  SePlay(5, 1, 1)
+end
+return module
+"""
+
 RED, BLUE, SKIN = 0xF800, 0x001F, 0xFF38
 
 
@@ -252,6 +305,10 @@ def assets():
     out["data/script/act_hero_01.lua"] = (b"-- not MODEL_ANIME_ACT_FIRE_0301\nlocal MODEL_ANIME_ACT_HERO_0101 = 901\n"
                                           b"ModelReady(MODEL_ANIME_ACT_HERO_0101)")
     out["data/script/act_sword_01.lub"] = b"\x1bLua\x51\x04\x1dMODEL_ANIME_ACT_SWORD_0101_1\0\x04\x1dMODEL_ANIME_ACT_SWORD_0101_2\0"
+    out["data/script/act_glow_03.lua"] = SCRIPT
+    out["data/act/test.ced"] = battle_map()
+    out["data/act/sky/two.nltx"] = paint(BLUE, BLUE)
+    out["data/se/five.nlsd"] = out["data/voice/jp/00000008.nlsd"] = out["data/voice/en/00000020.nlsd"] = sound()
     for name, coat, hair in (("hero", RED, BLUE), ("mage", BLUE, RED)):
         for n in range(4):
             out[FOLDER + "%s_other_%d.nltx" % (name, n)] = paint(coat, hair)
@@ -296,6 +353,17 @@ def scene(ident, name):
             + text("data/act/%s.nmba" % name) + i32(1, 100, 0) + i32(0) + i32(0) + i32(0) + i32(*[0] * 28))
 
 
+def sky(ident):
+    row = text("data/act/FIRE_0301.nmbm") + text("") + i32(1, 100, 0) + i32(0) + i32(0) + i32(1)
+    return (i32(ident) + text("MODEL_SPHERE_SKY") + text("") + row + text("data/act/sky/") + i32(0, 0)
+            + b"".join(map(text, ["one.nltx", "two.nltx"] + [""] * 22)) + i32(*[0] * 28))
+
+
+def voice(ident, who, *types):
+    return (i32(ident) + text("VOICE") + i32(0, 0, 0, who, 50, 80, 1, 0) + i32(*(int(n in types) for n in range(42)))
+            + i32(0, 0) + text("Hey!"))
+
+
 HERO = dict(ID=10, enumName="CHARA_HERO", name="Hero", tribalName="Brave", refID=1, classID=10,
             jobID=17, width=0.8, baseHP=30, baseSP=20, attributeRate=[0, 25, -50, 0], moveRange=5,
             jump=20, attackRange=1, modelID=100, helpID=10, uniqueEvilityID=1, feature=[88, 3],
@@ -303,7 +371,7 @@ HERO = dict(ID=10, enumName="CHARA_HERO", name="Hero", tribalName="Brave", refID
             personal=[0], version=100)
 MAGE = dict(HERO, ID=1011, enumName="CHARA_MAGE", name="Mage", classID=1010, helpID=1010, feature=[3],
             evility=[{"ID": 0, "learnLv": 0}], act=[{"ID": 501, "learnLv": 1}], colorID=2, jobRank=0,
-            charaRank=1, personal=[1010, 1011], uniqueEvilityID=3, modelID=101,
+            charaRank=1, personal=[1010, 1011], uniqueEvilityID=3, modelID=101, voiceID=33,
             height=1.5, normalAttack=7)
 
 INI = ("; settings\r\n[Recruit]\r\n; caf\xe9\r\n1200=10,max\r\n;1210=11,max\r\n\r\n"
@@ -319,13 +387,16 @@ def tables(extra_characters=()):
         "characlass": table([klass(10, [{"ID": 2, "learnLv": 77}]), klass(1010, [{"ID": 2, "learnLv": 50}])]),
         "charahelp": table([help_row(10), help_row(1010)]),
         "model": table([model(100, 4), model(101, 4, "mage"), scene(900, "HERO_0101"), scene(901, "HERO_0101"),
-                        scene(902, "SWORD_0101_1"), scene(903, "SWORD_0101_2"), scene(904, "FIRE_0301")]),
+                        scene(902, "SWORD_0101_1"), scene(903, "SWORD_0101_2"), scene(904, "FIRE_0301"), sky(910)]),
         "modelinfo": table([modelinfo(100), modelinfo(101)]),
         "modelsequence": table([i32(100, *[0] * 4, 0, 105, 10000, *[0] * 17)]),
         "evility": table([evility(1, "Main"), evility(2, "Boost", "Gain <effect 1 1>%, up to <maxValue 1> (<cond 1 1 1>)."),
                           evility(3, "Magic"), evility(4, "Boss only", enemy=1)]),
         "act": table([act(500, "Slash", "act_hero_01", "act_hero_01_omit"), act(501, "Fire", "act_fire_03"),
-                      act(502, "Unused", "act_sword_01")]),
+                      act(502, "Unused", "act_sword_01"), act(503, "Glow", "act_glow_03")]),
+        "se": table([i32(5) + text("SE_5") + i32(0, 0, 0, 0) + text("five.nlsd") + text("data/se/") + i32(100, 0, 0)]),
+        "voice": table([voice(7, 1), voice(8, 1), voice(20, 33, 0, 41), voice(21, 33, 0), voice(22, 1, 0)]),
+        "voicetype": table([i32(0) + text("VOICE_TYPE_ATTACK1") + text("") + i32(0), i32(1) + text("VOICE_TYPE_ATTACK2") + text("")]),
         "wish": table([i32(1200) + text("W") + loc("Recruit") + i32(1)]),
     }
 

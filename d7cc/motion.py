@@ -77,6 +77,15 @@ def moves(assets, row, sequence):
     return out
 
 
+def scripts(assets, script):
+    """The files of a script, unpacked. Mods have it as text, the game may have it compiled."""
+    for end in (".lua", ".lub"):
+        path = "data/script/%s%s" % (script, end)
+        if assets.has(path):
+            text = assets.read(path)
+            yield unpack(text)[1] if MAGIC in text[:0x220] else text
+
+
 def read_scenes(assets, script, rows):
     """The skill scenes that a script plays: ([model row], whether they were only guessed).
 
@@ -85,13 +94,7 @@ def read_scenes(assets, script, rows):
     """
     names = {row["enumName"]: row for row in reversed(rows)}
     numbers = {str(row["id"]).encode(): row for row in rows}
-    for end in (".lua", ".lub"):
-        path = "data/script/%s%s" % (script, end)
-        if not assets.has(path):
-            continue
-        text = assets.read(path)
-        if MAGIC in text[:0x220]:
-            text = unpack(text)[1]
+    for text in scripts(assets, script):
         if not text.startswith(b"\x1bLua"):
             text = re.sub(rb"--[^\r\n]*", b"", text)
         own = dict(re.findall(rb"\blocal\s+(\w+)\s*=\s*(\d+)", text))

@@ -157,7 +157,7 @@ class Assets:
             if mod in skip or not root.is_dir():
                 continue
             for path in root.rglob("*"):
-                if path.suffix.lower() in (".nltx", ".nmbm", ".nmbs", ".nmba", ".lua", ".lub"):
+                if path.suffix.lower() in (".nltx", ".nmbm", ".nmbs", ".nmba", ".lua", ".lub", ".ced", ".nlsd"):
                     self.loose[path.relative_to(root).as_posix().lower()] = path
 
     def _open_archives(self):
