@@ -2,15 +2,26 @@
 
 Makes new recruitable characters for **Disgaea 7 Complete** with the Overlord mod (PC).
 
-A new character starts as a copy of one that is already in the game. It keeps that character's model,
-animations, portrait and voice. You choose:
+A new character starts as a copy of one that is already in the game and keeps that character's
+animations and voice. You choose:
 
-- name, title, description and color
+- name, title and description
+- the look, with a live 3D preview: any color of the skin, hair, face and outfit, and the size
+- hair and face from another character (experimental)
+- your own portrait and cut-in, from a picture file or straight from the 3D view
 - base stats, aptitudes, masteries, resistances, movement, counter, critical
 - main evility, learned evilities and skills, with the level each is learned at
 - mana cost of the recruit bill and starting level
 
-New portraits, recolors and custom models are not supported yet.
+## Good to know about looks
+
+- Very similar colors share one swatch, so changing pale skin can also change a cream cape. A strong
+  shadow can be a swatch of its own.
+- "Hair" is everything that moves with the head, so hats, horns and ears come along.
+- Swapped hair moves stiffly with the head. Expressions that the new face does not have do nothing.
+- The preview shows the resting pose. Check a new mix of parts in the game before you build on it.
+- A character with a changed look has one color set. "Change Colors" in the game has nothing to offer.
+- New models cannot be made from scratch or imported.
 
 ## Use it
 
@@ -33,10 +44,14 @@ shows a warning. Open it and save it again to fix that.
 | --- | --- |
 | `mods/d7cc_characters/` | Everything about your characters. No other mod folder is changed. |
 | `mods/_loader/enabled_mods.txt` | Adds `d7cc_characters`, if the file exists. |
-| `mkplugins/overlord_edition.ini` | Adds one line per character under `[Recruit]`. |
+| `mkplugins/overlord_edition.ini` | Adds a line per character under `[Recruit]`, and under `[PortraitAtlas]` and `[PaletteMenu]` if it has its own look or pictures. |
 | `d7cc_backups/` | A dated copy of those two files from before each change. |
 
-Characters use IDs 12000-13999 and bills use IDs 1910-1999. IDs that another installed mod uses are skipped.
+The tool reads models and textures from the game's `.dat` archives and from the mods that are switched on.
+It never changes them.
+
+IDs in use: characters 12000-13999, bills 1910-1999, models 401200000-401201999, textures 23000-23899, window
+faces 4000-4899. IDs that another installed mod uses are skipped.
 
 ## Development
 
@@ -47,6 +62,8 @@ Python standard library only.
 
 - `d7cc/tables.py` reads the merged tables in `mods/_generated/data/database`
 - `d7cc/game.py` finds the game, checks a character and writes the files
+- `d7cc/archive.py`, `d7cc/texture.py` and `d7cc/model.py` read and write the game's file formats
+- `d7cc/looks.py` splits models into parts, finds their colors and combines them
 - `d7cc/server.py` and `d7cc/web/` are the local page
 
 The tests use made-up data. Do not commit files from the game, a mod or a save.

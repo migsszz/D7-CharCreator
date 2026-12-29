@@ -34,6 +34,9 @@ class Server(Case):
         spec = json.loads(self.ask("GET", "/api/template?base=10")[1])["spec"]
         self.assertEqual(self.ask("POST", "/api/save", {"id": None, "spec": spec})[0], 200)
         self.assertEqual(len(json.loads(self.ask("GET", "/api/state")[1])["characters"]), 1)
+        self.assertIn("swatches", json.loads(self.ask("POST", "/api/preview", {"spec": spec})[1]))
+        status, text = self.ask("GET", "/api/image?id=12000&kind=portrait")
+        self.assertEqual((status, "missing" in text), (400, True))
         self.assertEqual(self.ask("POST", "/api/remove", {"id": 12000})[0], 200)
         again = App(self.config)
         again.open_saved()
@@ -51,6 +54,8 @@ class Server(Case):
         self.assertEqual(self.ask("POST", "/api/save", "[1]")[0], 400)
         self.assertEqual(self.ask("POST", "/api/save", "nope")[0], 400)
         self.assertEqual(self.ask("GET", "/api/template?base=x")[0], 400)
+        self.assertEqual(self.ask("GET", "/api/image?id=1")[0], 400)
+        self.assertEqual(self.ask("GET", "/look.js")[0], 200)
         self.assertIn(self.app.token, self.ask("GET", "/")[1])
 
 

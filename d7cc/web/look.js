@@ -1,0 +1,338 @@
+"use strict";
+// The 3D view, recoloring and pictures. toHsv, fromHsv and shiftColor are the
+// same as in looks.py: change both together, or the preview stops matching.
+
+const fromBase64 = text => {
+  const raw = atob(text), out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+};
+const toBase64 = bytes => {
+  let raw = "";
+  for (let i = 0; i < bytes.length; i += 32768) raw += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(raw);
+};
+const modulo = (a, b) => { const left = a % b; return left < 0 ? left + b : left; };  // same as Python
+const parseHex = text => [1, 3, 5].map(i => parseInt(text.slice(i, i + 2), 16));
+const toHex = rgb => "#" + rgb.map(c => c.toString(16).padStart(2, "0")).join("");
+
+function toHsv(rgb) {
+  const [r, g, b] = rgb.map(c => c / 255);
+  const v = Math.max(r, g, b), span = v - Math.min(r, g, b);
+  if (!span) return [0, 0, v];
+  const h = v === r ? modulo((g - b) / span, 6) : v === g ? (b - r) / span + 2 : (r - g) / span + 4;
+  return [h, span / v, v];
+}
+
+function fromHsv(h, s, v) {
+  return [5, 3, 1].map(n => {
+    const k = modulo(n + h, 6);
+    return Math.floor((v - v * s * Math.max(0, Math.min(k, 4 - k, 1))) * 255 + .5);
+  });
+}
+
+function shiftColor(rgb, from, to) {
+  const [h, s, v] = toHsv(rgb), [oh, os, ov] = toHsv(from), [nh, ns, nv] = toHsv(to);
+  const scale = (x, a, b) => x <= a ? (a ? x * b / a : b) : 1 - (1 - x) * (1 - b) / (1 - a);
+  let turn = 0, amount;
+  if (os < .08 || s < .08 || ns < .08) amount = ns * (os >= .08 ? Math.min(1, s / os) : 1);
+  else { turn = modulo(h - oh + 3, 6) - 3; amount = scale(s, os, ns); }
+  return fromHsv(modulo(nh + turn, 6), amount, scale(v, ov, nv));
+}
+
+const from565 = c => {
+  const r = c >> 11, g = c >> 5 & 63, b = c & 31;
+  return [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2];
+};
+const to565 = ([r, g, b]) => Math.floor((r * 31 + 127) / 255) << 11 | Math.floor((g * 63 + 127) / 255) << 5 | Math.floor((b * 31 + 127) / 255);
+
+const PART_NAMES = ["body", "hair", "face"];
+
+// Decode a texture to RGBA. swaps: per part number, a function RGB565 -> RGB565 or null.
+function decodeTexture(texture, swaps) {
+  const { width, height, bytes, labels } = texture;
+  const words = new Uint16Array(bytes.buffer);
+  const out = new Uint32Array(width * height), across = (width + 3) >> 2, down = (height + 3) >> 2;
+  const pack = ([r, g, b]) => (255 << 24 | b << 16 | g << 8 | r) >>> 0;
+  const colors = new Uint32Array(4);
+  for (let by = 0; by < down; by++) for (let bx = 0; bx < across; bx++) {
+    const n = by * across + bx, swap = swaps[labels[n]];
+    let c0 = words[n * 4], c1 = words[n * 4 + 1];
+    const four = c0 > c1;
+    if (swap) { c0 = swap(c0); c1 = swap(c1); }
+    const a = from565(c0), b = from565(c1);
+    colors[0] = pack(a); colors[1] = pack(b);
+    colors[2] = pack(a.map((x, i) => four ? Math.floor((2 * x + b[i]) / 3) : (x + b[i]) >> 1));
+    colors[3] = four ? pack(a.map((x, i) => Math.floor((x + 2 * b[i]) / 3))) : 0xff000000;
+    const bits = words[n * 4 + 2] | words[n * 4 + 3] << 16;
+    for (let p = 0; p < 16; p++) {
+      const x = bx * 4 + (p & 3), y = by * 4 + (p >> 2);
+      if (x < width && y < height) out[y * width + x] = colors[bits >>> 2 * p & 3];
+    }
+  }
+  return new Uint8Array(out.buffer);
+}
+
+const VERTEX_SHADER = `#version 300 es
+in vec3 position; in vec3 normal; in vec2 uv;
+uniform mat4 camera; uniform float grow;
+out vec2 place; out vec3 facing;
+void main() { place = uv; facing = normal; gl_Position = camera * vec4(position + normalize(normal) * grow, 1.0); }`;
+const PIXEL_SHADER = `#version 300 es
+precision mediump float;
+in vec2 place; in vec3 facing;
+uniform sampler2D paint; uniform vec3 light; uniform float line;
+out vec4 color;
+void main() {
+  vec3 base = texture(paint, place).rgb;
+  float lit = smoothstep(-0.12, -0.04, dot(normalize(facing), light));
+  color = vec4(line > 0.5 ? base * 0.25 : base * mix(vec3(0.80, 0.76, 0.84), vec3(1.0), lit), 1.0);
+}`;
+
+const multiply = (a, b) => Array.from({ length: 16 }, (_, i) => {
+  const row = i & 3, column = i >> 2;
+  return a[row] * b[column * 4] + a[row + 4] * b[column * 4 + 1] + a[row + 8] * b[column * 4 + 2] + a[row + 12] * b[column * 4 + 3];
+});
+
+class Viewer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    const gl = this.gl = canvas.getContext("webgl2", { antialias: true, alpha: true });
+    if (!gl) throw new Error("This browser cannot show 3D models (WebGL 2 is off).");
+    const program = gl.createProgram();
+    for (const [kind, text] of [[gl.VERTEX_SHADER, VERTEX_SHADER], [gl.FRAGMENT_SHADER, PIXEL_SHADER]]) {
+      const shader = gl.createShader(kind);
+      gl.shaderSource(shader, text);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+    }
+    ["position", "normal", "uv"].forEach((name, i) => gl.bindAttribLocation(program, i, name));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("This browser cannot show 3D models.");
+    gl.useProgram(program);
+    this.at = Object.fromEntries(["camera", "grow", "light", "line"].map(n => [n, gl.getUniformLocation(program, n)]));
+    this.buffers = Array.from({ length: 4 }, () => gl.createBuffer());
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.CULL_FACE);
+    this.model = null;
+    this.textures = [];
+    this.turn = 0.35; this.tilt = 0.05; this.zoom = 1; this.center = [0, 0, 0]; this.reach = 1;
+    this.listen();
+    new ResizeObserver(() => this.draw()).observe(canvas);
+  }
+
+  listen() {
+    const canvas = this.canvas, held = new Map();
+    let gap = 0;
+    canvas.addEventListener("contextmenu", e => e.preventDefault());
+    canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); held.set(e.pointerId, e); gap = 0; });
+    const drop = e => { held.delete(e.pointerId); gap = 0; };
+    canvas.addEventListener("pointerup", drop);
+    canvas.addEventListener("pointercancel", drop);
+    canvas.addEventListener("pointermove", e => {
+      const before = held.get(e.pointerId);
+      if (!before || !this.model) return;
+      const dx = e.clientX - before.clientX, dy = e.clientY - before.clientY;
+      held.set(e.pointerId, e);
+      if (held.size === 2) {
+        const [a, b] = [...held.values()], now = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+        if (gap) this.zoomBy(now / gap);
+        gap = now;
+        this.pan(dx / 2, dy / 2);
+      } else if (e.shiftKey || e.buttons & 6) this.pan(dx, dy);
+      else { this.turn += dx * .01; this.tilt = Math.max(-1.4, Math.min(1.4, this.tilt + dy * .01)); }
+      this.draw();
+    });
+    canvas.addEventListener("wheel", e => { e.preventDefault(); this.zoomBy(Math.exp(-e.deltaY * .001)); this.draw(); }, { passive: false });
+    canvas.addEventListener("keydown", e => {
+      const step = { ArrowLeft: [-.15, 0], ArrowRight: [.15, 0], ArrowUp: [0, -.1], ArrowDown: [0, .1] }[e.key];
+      if (step) { this.turn += step[0]; this.tilt = Math.max(-1.4, Math.min(1.4, this.tilt + step[1])); }
+      else if (e.key === "+" || e.key === "=") this.zoomBy(1.1);
+      else if (e.key === "-") this.zoomBy(1 / 1.1);
+      else return;
+      e.preventDefault();
+      this.draw();
+    });
+  }
+
+  zoomBy(factor) { this.zoom = Math.max(.4, Math.min(14, this.zoom * factor)); }
+
+  pan(dx, dy) {
+    const unit = this.reach * 2 / this.zoom / this.canvas.clientHeight;
+    this.center[0] -= dx * unit * Math.cos(this.turn);
+    this.center[2] -= dx * unit * -Math.sin(this.turn);
+    this.center[1] += dy * unit;
+  }
+
+  setModel(model, keepView) {
+    const gl = this.gl;
+    const spots = new Float32Array(fromBase64(model.positions).buffer);
+    const upload = (n, kind, data) => { gl.bindBuffer(kind, this.buffers[n]); gl.bufferData(kind, data, gl.STATIC_DRAW); };
+    const attribute = (n, size, kind) => { gl.enableVertexAttribArray(n); gl.vertexAttribPointer(n, size, kind, false, 0, 0); };
+    upload(0, gl.ARRAY_BUFFER, spots); attribute(0, 3, gl.FLOAT);
+    upload(1, gl.ARRAY_BUFFER, fromBase64(model.normals)); attribute(1, 3, gl.FLOAT);
+    upload(2, gl.ARRAY_BUFFER, fromBase64(model.uvs)); attribute(2, 2, gl.HALF_FLOAT);
+    upload(3, gl.ELEMENT_ARRAY_BUFFER, fromBase64(model.indices));
+    const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < spots.length; i++) { const k = i % 3; low[k] = Math.min(low[k], spots[i]); high[k] = Math.max(high[k], spots[i]); }
+    this.box = { low, high };
+    this.head = model.head;
+    this.textures.forEach(t => gl.deleteTexture(t));
+    this.textures = model.textures.map(() => gl.createTexture());
+    this.model = model;
+    model.textures.forEach(t => { t.bytes = fromBase64(t.data); t.labels = fromBase64(t.labels); delete t.data; });
+    model.tables = Object.fromEntries(Object.entries(model.groups).map(([part, text]) => [part, fromBase64(text)]));
+    this.painted = model.textures.map(() => null);
+    if (!keepView) this.look("body");
+  }
+
+  // colors: part -> { old color: new color }
+  setColors(colors) {
+    const gl = this.gl, model = this.model;
+    if (!model) return;
+    const swaps = PART_NAMES.map(part => {
+      const own = model.swatches.filter(s => s.part === part), table = model.tables[part], changes = colors[part] || {};
+      const targets = own.map(s => changes[s.color] ? [parseHex(s.color), parseHex(changes[s.color])] : null);
+      if (!table || !targets.some(Boolean)) return null;
+      const known = new Map();
+      return color => {
+        let made = known.get(color);
+        if (made === undefined) {
+          const target = targets[table[color]];
+          made = target ? to565(shiftColor(from565(color), ...target)) : color;
+          known.set(color, made);
+        }
+        return made;
+      };
+    });
+    model.textures.forEach((texture, n) => {
+      const state = JSON.stringify(texture.parts.map(p => colors[PART_NAMES[p]] || {}));
+      if (this.painted[n] === state) return;
+      this.painted[n] = state;
+      const pixels = decodeTexture(texture, swaps.map((s, p) => texture.parts.includes(p) ? s : null));
+      gl.bindTexture(gl.TEXTURE_2D, this.textures[n]);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, texture.width, texture.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    });
+    this.draw();
+  }
+
+  look(kind) {
+    const { low, high } = this.box, tall = high[1] - low[1];
+    this.turn = .35; this.tilt = .05; this.zoom = 1;
+    this.reach = Math.max(tall, (high[0] - low[0]) * .8) * .56;
+    this.center = [(low[0] + high[0]) / 2, (low[1] + high[1]) / 2, 0];
+    if (kind === "face" && this.head) {
+      this.center = [this.head[0], this.head[1] + (high[1] - this.head[1]) * .3, this.head[2]];
+      this.zoom = this.reach / (Math.max(high[1] - this.head[1], tall * .12) * .75);
+    }
+    this.draw();
+  }
+
+  draw(width, height) {
+    const gl = this.gl, canvas = this.canvas;
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    const w = width || Math.round(canvas.clientWidth * ratio), h = height || Math.round(canvas.clientHeight * ratio);
+    if (!w || !h) return;
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    if (!this.model) return;
+    const lens = 4, half = this.reach / this.zoom, away = half * lens, near = away * .02 + .001, far = away + this.reach * 8;
+    const cy = Math.cos(this.turn), sy = Math.sin(this.turn), cx = Math.cos(this.tilt), sx = Math.sin(this.tilt);
+    // Turn around the up axis, tilt, then step back.
+    const rotate = [cy, sx * sy, -cx * sy, 0, 0, cx, sx, 0, sy, -sx * cy, cx * cy, 0, 0, 0, 0, 1];
+    const move = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...this.center.map(c => -c), 1];
+    const view = multiply([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -away, 1], multiply(rotate, move));
+    const lensing = [lens * h / w, 0, 0, 0, 0, lens, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0];
+    gl.uniformMatrix4fv(this.at.camera, false, multiply(lensing, view));
+    // The light stays at the viewer's upper left.
+    const light = [-.4, .5, .77];
+    gl.uniform3f(this.at.light, ...[0, 1, 2].map(i => rotate[i * 4] * light[0] + rotate[i * 4 + 1] * light[1] + rotate[i * 4 + 2] * light[2]));
+    for (const outline of [true, false]) {
+      gl.cullFace(outline ? gl.FRONT : gl.BACK);
+      gl.uniform1f(this.at.line, outline ? 1 : 0);
+      gl.uniform1f(this.at.grow, outline ? Math.min(half, this.reach * .5) * .006 : 0);
+      for (const part of this.model.draws) {
+        if (part.texture < 0) continue;
+        gl.bindTexture(gl.TEXTURE_2D, this.textures[part.texture]);
+        gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, part.start * 4);
+      }
+    }
+  }
+
+  // The current view as a canvas with a clear background.
+  snapshot(width, height) {
+    const copy = document.createElement("canvas");
+    copy.width = width; copy.height = height;
+    this.draw(width, height);
+    copy.getContext("2d").drawImage(this.canvas, 0, 0);
+    this.draw();
+    return copy;
+  }
+
+  close() { const lose = this.gl.getExtension("WEBGL_lose_context"); if (lose) lose.loseContext(); }
+}
+
+// A picture of a fixed size that can be moved and zoomed inside its frame.
+class Picture {
+  constructor(width, height, changed) {
+    this.width = width; this.height = height; this.changed = changed;
+    this.canvas = document.createElement("canvas");
+    this.canvas.width = width; this.canvas.height = height;
+    this.canvas.className = "picture";
+    this.source = null;
+    let from = null;
+    this.canvas.addEventListener("pointerdown", e => { if (this.source) { from = e; this.canvas.setPointerCapture(e.pointerId); } });
+    this.canvas.addEventListener("pointerup", () => { from = null; });
+    this.canvas.addEventListener("pointermove", e => {
+      if (!from) return;
+      const unit = width / this.canvas.clientWidth;
+      this.x += (e.clientX - from.clientX) * unit; this.y += (e.clientY - from.clientY) * unit;
+      from = e;
+      this.draw(); this.changed();
+    });
+  }
+
+  set(source) {
+    this.source = source;
+    this.fit = Math.max(this.width / source.width, this.height / source.height);
+    this.zoom = 1; this.x = this.width / 2; this.y = this.height / 2;
+    this.draw(); this.changed();
+  }
+
+  setZoom(zoom) {
+    const by = zoom / this.zoom;
+    this.x = this.width / 2 + (this.x - this.width / 2) * by;
+    this.y = this.height / 2 + (this.y - this.height / 2) * by;
+    this.zoom = zoom;
+    this.draw(); this.changed();
+  }
+
+  draw() {
+    const pen = this.canvas.getContext("2d"), scale = this.fit * this.zoom;
+    pen.clearRect(0, 0, this.width, this.height);
+    pen.imageSmoothingQuality = "high";
+    const w = this.source.width * scale, h = this.source.height * scale;
+    pen.drawImage(this.source, this.x - w / 2, this.y - h / 2, w, h);
+  }
+
+  show(rgba) {  // a picture saved earlier
+    this.source = null;
+    this.canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(rgba), this.width, this.height), 0, 0);
+  }
+
+  rgba() { return toBase64(this.canvas.getContext("2d").getImageData(0, 0, this.width, this.height).data); }
+
+  // The list portrait shows the middle of the big one.
+  small(edge, size) {
+    const copy = document.createElement("canvas");
+    copy.width = copy.height = size;
+    const pen = copy.getContext("2d");
+    pen.imageSmoothingQuality = "high";
+    pen.drawImage(this.canvas, edge, edge, this.width - 2 * edge, this.height - 2 * edge, 0, 0, size, size);
+    return toBase64(pen.getImageData(0, 0, size, size).data);
+  }
+}

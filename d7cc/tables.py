@@ -147,22 +147,48 @@ def _charahelp(r):
     return out
 
 
+def _float(r):
+    return float("%.7g" % r.f32())
+
+
+def _versions(r):
+    return {name: r.i32() for name in ("version", "region", "product", "platform")}
+
+
 def _model(r):
-    out = {"ID": r.i32(), "enumName": r.text()}
-    for _ in range(3):  # comment, model file, animation file
-        r.text()
-    r.fixed(3)
-    r.many(lambda: (r.i32(), r.text(), r.i32(), r.i32()))
-    r.many(lambda: (r.text(), r.fixed(4)))
+    out = {"id": r.i32(), "enumName": r.text(), "comment": r.text(), "modelFileName": r.text(),
+           "animeFileName": r.text(), "type": r.i32(), "scale": r.i32(), "isUseCamera": r.i32()}
+    out["parts"] = r.many(lambda: {"slot": r.i32(), "nodeName": r.text(), "modelId": r.i32(),
+                                   "isInvisible": r.i32()})
+    out["external"] = r.many(lambda: {"nodeName": r.text(), "scale": r.i32(), "rotX": r.i32(),
+                                      "rotY": r.i32(), "rotZ": r.i32()})
+    out["textureInfo"] = r.many(lambda: {"folderName": r.text(), "part": r.i32(), "base": r.i32(),
+                                         "fileName": [r.text() for _ in range(24)]})
+    out["rampMaxIndex"] = r.fixed(24)
+    out.update(_versions(r))
+    return out
 
-    def texture():
-        r.text()
-        r.fixed(2)
-        return sum(1 for _ in range(24) if r.text())
 
-    # Number of colour variants the model has textures for.
-    out["colors"] = max(r.many(texture), default=0)
-    r.fixed(24 + 4)
+def _modelinfo(r):
+    value = lambda: {"name": r.text(), "type": r.i32(), "valList": r.many(lambda: _float(r))}
+    entry = lambda: {"name": r.text(), "parameter": r.many(value)}
+    out = {"id": r.i32(), "refId": r.i32(), "charaId": r.text(), "charaName": r.text(),
+           "modelType": r.i32(), "headName": r.text(), "headOffset": _float(r)}
+    out["material"] = r.many(lambda: {"categoryId": r.i32(), "data": r.many(entry)})
+    out["giantOffsetPos"] = [_float(r) for _ in range(3)]
+    out["giantSize"] = _float(r)
+    out["blendSequence"] = r.i32()
+    out["liftLayerId"] = r.text()
+    out["isWeaponHandBlend"], out["motionList"] = r.i32(), r.i32()
+    out["circleShadowScale"] = _float(r)
+    out.update(_versions(r))
+    return out
+
+
+def _modelsequence(r):
+    out = {"id": r.i32()}
+    out.update(_versions(r))
+    out["sequenceId"] = r.fixed(20)
     return out
 
 
@@ -207,6 +233,8 @@ READERS = {
     "characlass": (_characlass, True),
     "charahelp": (_charahelp, True),
     "model": (_model, True),
+    "modelinfo": (_modelinfo, True),
+    "modelsequence": (_modelsequence, True),
     "evility": (_evility, True),
     "act": (_act, False),
     "wish": (_wish, False),
@@ -223,7 +251,7 @@ def parse(table, data):
             row = read(reader)
             if whole and reader.pos != len(raw):
                 raise TableError("row %d has %d unread bytes" % (index, len(raw) - reader.pos))
-            out[row["ID"]] = row
+            out[row["ID"] if "ID" in row else row["id"]] = row
     except TableError as error:
         raise TableError("Could not read the %s table: %s. The game or mod may have "
                          "changed its format." % (table, error)) from None

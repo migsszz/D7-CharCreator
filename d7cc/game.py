@@ -1,13 +1,16 @@
 """Reads a Disgaea 7 install and writes custom characters into its mods folder."""
+import base64
 import copy
 import json
 import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
-from . import tables
+from . import looks, tables, texture
+from .archive import AssetError, Assets, pack
 from .tables import LANGS
 
 MOD = "d7cc_characters"          # our own mod folder, nothing else is written in mods/
@@ -20,6 +23,17 @@ INI = Path("mkplugins/overlord_edition.ini")
 # Unused by the game and by Overlord. Kept under 16384 like every ID the mod uses.
 CHARACTER_IDS = range(12000, 14000)
 WISH_IDS = range(1910, 2000)
+
+# Every character gets its own numbers in these ranges, worked out from its two IDs.
+MODEL_BASE = 401200000           # + (character ID - 12000)
+FACE_BASE, TEXTURE_BASE = 4000, 23000  # + 10 * (wish ID - 1910)
+TEXTURE_SLOTS = 8                # big portrait, small portrait, six cut-ins
+MAX_PORTRAIT_COLORS = 6
+# Overlord draws a custom portrait with the picture positions of window face 1010.
+PORTRAIT_DONOR = 1010
+
+# image -> (width, height)
+IMAGES = {"portrait": (338, 338), "small": (72, 72), "cutin": (336, 1080)}
 
 FEATURE_UNIQUE = 88
 CLASS_EVILITY_LEVELS = (50, 100, 500, 3000, 6000)
@@ -47,6 +61,10 @@ LISTS = {
     "weaponResist": ("Weapon resistance", RESISTS, -100, 100),
     "weaponMastarly": ("Mastery", MASTERIES, 0, 100),
 }
+
+
+# What characters saved before version 0.2 do not have yet.
+BLANK = {"look": {"hair": "own", "face": "own", "size": 100, "colors": {}}, "portrait": False, "cutin": False}
 
 
 class CreatorError(Exception):
@@ -91,57 +109,67 @@ def enabled_add(text, mod):
     return text + mod + nl
 
 
-def _recruit_section(lines):
-    """(first line after the header, end) of [Recruit], or None."""
+def _section(lines, name):
+    """(first line after the header, end) of a section, or None."""
     start = None
     for index, line in enumerate(lines):
         header = re.match(r"\s*\[([^\]]*)\]", line)
         if header and start is not None:
             return start, index
-        if header and header.group(1).strip().lower() == "recruit":
+        if header and header.group(1).strip().lower() == name.lower():
             start = index + 1
     return None if start is None else (start, len(lines))
 
 
-def recruit_rules(text):
-    """Active [Recruit] rules as {wish ID: (character ID, rest)}."""
+def ini_rules(text, name):
+    """Active rules of a section as {number: text after the = sign}."""
     lines = text.splitlines()
-    section = _recruit_section(lines)
+    section = _section(lines, name)
     out = {}
     for line in lines[slice(*section)] if section else ():
-        match = re.match(r"\s*(\d+)\s*=\s*(\d+)\s*(?:,(.*))?$", line)
+        match = re.match(r"\s*(\d+)\s*=\s*(.*?)\s*$", line)
         if match:
-            out[int(match.group(1))] = (int(match.group(2)), (match.group(3) or "").strip())
+            out[int(match.group(1))] = match.group(2)
     return out
 
 
-def recruit_remove(text, wish):
+def ini_remove(text, name, key):
     lines = text.splitlines(keepends=True)
-    section = _recruit_section(lines)
+    section = _section(lines, name)
     if not section:
         return text
-    drop = re.compile(r"\s*(?:%d\s*=|; d7cc %d\b)" % (wish, wish))
+    drop = re.compile(r"\s*(?:%d\s*=|; d7cc %d\b)" % (key, key))
     start, end = section
     kept = [line for line in lines[start:end] if not drop.match(line)]
     return "".join(lines[:start] + kept + lines[end:])
 
 
-def recruit_set(text, wish, character, level, label):
+def ini_set(text, name, key, value, label):
+    if ini_rules(text, name).get(key) == value:
+        return text
     nl = newline_of(text)
     label = re.sub(r"[^A-Za-z0-9 '._-]", "", label).strip()
-    rule = ["; d7cc %d %s" % (wish, label) + nl, "%d=%d,%s" % (wish, character, level) + nl]
-    if recruit_rules(text).get(wish) == (character, str(level)):
-        return text
-    lines = recruit_remove(text, wish).splitlines(keepends=True)
+    rule = ["; d7cc %d %s" % (key, label) + nl, "%d=%s" % (key, value) + nl]
+    lines = ini_remove(text, name, key).splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += nl
-    section = _recruit_section(lines)
+    section = _section(lines, name)
     if not section:
-        return "".join(lines + [nl, "[Recruit]" + nl] + rule)
+        return "".join(lines + [nl, "[%s]" % name + nl] + rule)
     start, end = section
     # Right after the last rule: comments further down belong to the next section.
     spot = max((i + 1 for i in range(start, end) if re.match(r"\s*\d+\s*=", lines[i])), default=start)
     return "".join(lines[:spot] + rule + lines[spot:])
+
+
+def recruit_rules(text):
+    """Active [Recruit] rules as {wish ID: (character ID, rest)}."""
+    out = {}
+    for wish, value in ini_rules(text, "Recruit").items():
+        match = re.match(r"(\d+)\s*(?:,(.*))?$", value)
+        if match:
+            out[wish] = (int(match.group(1)), (match.group(2) or "").strip())
+    return out
 
 
 # ---------------------------------------------------------------- finding the game
@@ -229,6 +257,20 @@ def _learn(rows):
     return list(out.values())
 
 
+def _look(look):
+    """Whether a look needs a model of its own."""
+    return bool(look["hair"] != "own" or look["face"] != "own" or look["colors"] or look["size"] != 100)
+
+
+def _slots(wish):
+    """(window face ID, first texture ID) of a character."""
+    return FACE_BASE + 10 * (wish - WISH_IDS[0]), TEXTURE_BASE + 10 * (wish - WISH_IDS[0])
+
+
+def _model_id(ident):
+    return MODEL_BASE + ident - CHARACTER_IDS[0]
+
+
 class Game:
     def __init__(self, folder):
         self.folder = check_folder(folder)
@@ -244,6 +286,16 @@ class Game:
                                    "installed." % path.name) from None
             except tables.TableError as error:
                 raise CreatorError(str(error)) from None
+        self.assets = Assets(self.folder, self._mods(), skip=(MOD,))
+        self.sources = OrderedDict()
+
+    def _mods(self):
+        """Mods that are switched on, in loading order. Without a list the loader loads all."""
+        try:
+            lines = [line.strip() for line in read_text(self.folder / ENABLED).splitlines()]
+            return [line for line in lines if re.match(r"[^#;/\\.][^/\\]*$", line)]
+        except FileNotFoundError:
+            return sorted(p.name for p in (self.folder / "mods").iterdir() if p.is_dir() and p.name[0] != "_")
 
     # ---- our own characters
 
@@ -252,7 +304,8 @@ class Game:
         path = self.mod / MANIFEST
         try:
             data = json.loads(path.read_text("utf-8"))
-            return {int(e["id"]): {"id": int(e["id"]), "wish": int(e["wish"]), "spec": dict(e["spec"])}
+            return {int(e["id"]): {"id": int(e["id"]), "wish": int(e["wish"]), "spec": {**copy.deepcopy(BLANK), **e["spec"]},
+                                   "files": [str(f) for f in e.get("files", [])]}
                     for e in data["characters"]}
         except FileNotFoundError:
             return {}
@@ -267,7 +320,8 @@ class Game:
 
     def other_mod_ids(self):
         """IDs in the JSON files of every other mod, switched on or not."""
-        used = {name: {} for name in ("character", "characlass", "charahelp", "wish")}
+        used = {name: {} for name in ("character", "characlass", "charahelp", "wish",
+                                     "model", "modelinfo", "modelsequence", "texture")}
         for name, ids in used.items():
             for path in (self.folder / "mods").glob("*/databases/%s/*.json" % name):
                 mod = path.parents[2].name
@@ -278,12 +332,19 @@ class Game:
 
     def _free_ids(self, entries):
         others = self.other_mod_ids()
-        rules = recruit_rules(self._ini_text() or "")
+        ini = self._ini_text() or ""
+        rules, faces = recruit_rules(ini), ini_rules(ini, "PortraitAtlas")
         taken = {c for c, _ in rules.values()} | set(entries)
         for name in ("character", "characlass", "charahelp"):
             taken |= set(self.tables[name]) | set(others[name])
+        for name in ("model", "modelinfo", "modelsequence"):
+            taken |= {i - MODEL_BASE + CHARACTER_IDS[0] for i in others[name]}
         wishes = set(self.tables["wish"]) | set(others["wish"]) | set(rules)
         wishes |= {e["wish"] for e in entries.values()}
+        for wish in WISH_IDS:
+            face, first = _slots(wish)
+            if any(face + n in faces for n in range(10)) or any(first + n in others["texture"] for n in range(10)):
+                wishes.add(wish)
         try:
             return (next(i for i in CHARACTER_IDS if i not in taken),
                     next(i for i in WISH_IDS if i not in wishes))
@@ -343,7 +404,8 @@ class Game:
                 "description": [tables.clean(d["en"]) for d in help_row["description"][:3]] if help_row else [],
                 "color": row["colorID"], "uniqueEvility": row["uniqueEvilityID"],
                 "evility": _learn(row["evility"]), "act": _learn(row["act"]),
-                "cost": 100, "level": 1}
+                "cost": 100, "level": 1,
+                **copy.deepcopy(BLANK)}
         spec["description"] += [""] * (3 - len(spec["description"]))
         if not spec["evility"]:
             # Generic classes keep their evilities in the class row instead.
@@ -355,7 +417,11 @@ class Game:
         return {"spec": spec, "colors": self.color_count(row)}
 
     def color_count(self, row):
-        return max(self.tables["model"][row["modelID"]]["colors"], row["colorID"] + 1)
+        return max(self._colors(row), row["colorID"] + 1)
+
+    def _colors(self, row):
+        return max((sum(1 for f in t["fileName"] if f) for t in
+                    self.tables["model"][row["modelID"]]["textureInfo"]), default=0)
 
     # ---- checking and building
 
@@ -430,9 +496,194 @@ class Game:
             problems.append("Choose a main evility.")
         elif out["uniqueEvility"] in [e["ID"] for e in out["evility"]]:
             problems.append("The main evility is also in the evility list.")
+        out["look"] = self._check_look(spec.get("look"), problems, number)
+        for key in ("portrait", "cutin"):
+            out[key] = spec.get(key) is True
+        if (out["portrait"] or out["cutin"]) and not _look(out["look"]) and out["color"] >= MAX_PORTRAIT_COLORS:
+            problems.append("Own pictures only work with the first %d colors. Pick one of those, or change "
+                            "any color of the model." % MAX_PORTRAIT_COLORS)
         if problems:
             raise CreatorError("\n".join(problems))
         return out
+
+    def _check_look(self, look, problems, number):
+        look = look if isinstance(look, dict) else {}
+        out = {"hair": look.get("hair", "own"), "face": look.get("face", "own"),
+               "size": number(look.get("size", 100), "Size", 25, 400), "colors": {}}
+        for part in ("hair", "face"):
+            value = out[part]
+            if value == "own":
+                continue
+            if type(value) is not int or value in CHARACTER_IDS or value not in self.tables["character"]:
+                problems.append("The character chosen for the %s is not in the game's tables." % part)
+                out[part] = "own"
+        colors = look.get("colors", {})
+        for part, changes in colors.items() if isinstance(colors, dict) else ():
+            try:
+                changes = {looks.hex_color(looks.parse_color(old)): looks.hex_color(looks.parse_color(new))
+                           for old, new in changes.items()}
+                if part not in looks.PARTS or len(changes) > looks.MAX_GROUPS:
+                    raise ValueError
+            except (AttributeError, ValueError):
+                problems.append("One of the colors could not be read.")
+                continue
+            changes = {old: new for old, new in changes.items() if old != new}
+            if changes:
+                out["colors"][part] = changes
+        return out
+
+    # ---- looks
+
+    def _source(self, character, variant):
+        """The model of a character, from a small cache."""
+        row = self._base(character)
+        key = (row["modelID"], variant)
+        with self.lock:
+            if key not in self.sources:
+                try:
+                    self.sources[key] = looks.Source(self.assets, self.tables["model"][row["modelID"]], variant)
+                except AssetError as error:
+                    raise CreatorError("The model of %s cannot be used: %s." % (
+                        tables.clean(row["name"]["en"]) or character, str(error).rstrip("."))) from None
+                while len(self.sources) > 6:
+                    self.sources.popitem(last=False)
+            self.sources.move_to_end(key)
+            return self.sources[key]
+
+    def look(self, base, color, hair, face):
+        """Combine a model. Raises CreatorError if that cannot be done."""
+        body = self._source(base, color)
+        other = lambda who: self._source(who, self._base(who)["colorID"])
+        try:
+            return looks.Look(body, body if hair == "own" else other(hair),
+                              body if face == "own" else other(face))
+        except AssetError as error:
+            raise CreatorError(str(error)) from None
+
+    def preview(self, spec):
+        """The model for the page, from the parts of a spec that decide its shape."""
+        problems = []
+
+        def number(value, label, low, high):
+            return value if type(value) is int and low <= value <= high else low
+        spec = spec if isinstance(spec, dict) else {}
+        base = spec.get("base") if type(spec.get("base")) is int else None
+        color = number(spec.get("color"), "", 0, self.color_count(self._base(base)) - 1)
+        look = self._check_look(spec.get("look"), problems, number)
+        if problems:
+            raise CreatorError("\n".join(problems))
+        return self.look(base, color, look["hair"], look["face"]).preview()
+
+    def _build_look(self, spec, ident):
+        """(rows, files) of a character with a model of its own."""
+        base = self.tables["character"][spec["base"]]
+        look, number = spec["look"], _model_id(ident)
+        shape = self.look(spec["base"], spec["color"], look["hair"], look["face"])
+        colors = {}
+        for index, part in enumerate(looks.PARTS):
+            source = shape.sources[index]
+            names = [looks.hex_color(c) for c in source.groups[index]]
+            for old, new in look["colors"].get(part, {}).items():
+                if old not in names:
+                    raise CreatorError("The %s no longer has the color %s. Open Look and save again." % (part, old))
+                colors.setdefault(index, {})[names.index(old)] = looks.parse_color(new)
+        folder = "data/model/character/d7cc_%d/" % ident
+        row = copy.deepcopy(self.tables["model"][base["modelID"]])
+        order = [t["fileName"][0].lower() for t in row["textureInfo"]]
+        names = sorted(shape.textures, key=lambda n: order.index(n.lower()) if n.lower() in order else len(order))
+        files = {folder + n: texture.write_bc1(*shape.recolored(n, colors)) for n in names}
+        if shape.changed:
+            row["modelFileName"] = folder + "RIG_d7cc_%d.nmbm" % ident
+            files[row["modelFileName"]] = b"\1\0\0\0\xff\xff\xff\xff\x0c\0\0\0" + pack(shape.write(), 9)
+        tag = "MODEL_CHARA_D7CC_%d" % ident
+        row.update(id=number, enumName=tag, comment=tag, scale=round(row["scale"] * look["size"] / 100))
+        row["textureInfo"] = [{"folderName": folder, "part": 0, "base": 0, "fileName": [n] + [""] * 23}
+                              for n in names]
+        rows = {"model/%d_%s.json" % (number, tag): row}
+        for table in ("modelinfo", "modelsequence"):
+            old = self.tables[table].get(base["modelID"])
+            if old:
+                rows["%s/%d_%s.json" % (table, number, tag)] = new = copy.deepcopy(old)
+                new["id"] = number
+                if table == "modelinfo" and look["face"] != "own":
+                    # Eyebrow settings go with the face.
+                    donor = self.tables[table].get(self.tables["character"][look["face"]]["modelID"])
+                    if donor:
+                        new["material"] = copy.deepcopy(donor["material"])
+        return rows, files
+
+    # ---- pictures
+
+    def _texture_file(self, ident, kind):
+        return "data/texture/d7cc_%d_%s" % (ident, kind)
+
+    def image(self, ident, kind):
+        """A saved picture as RGBA, for the page."""
+        if ident not in self.manifest() or kind not in ("portrait", "cutin"):
+            raise CreatorError("There is no such picture.")
+        try:
+            data = (self.mod / "files" / (self._texture_file(ident, kind) + ".nltx")).read_bytes()
+        except FileNotFoundError:
+            raise CreatorError("The saved picture is missing. Choose it again.") from None
+        wide, high = IMAGES[kind]
+        return texture.read_pixels(data, 1 if kind == "portrait" else 0, wide, high)
+
+    def _pictures(self, spec, ident, images):
+        """{path: bytes} for new pictures. Checks that the ones to keep exist."""
+        files, images = {}, images if isinstance(images, dict) else {}
+        for key, kinds in (("portrait", ("portrait", "small")), ("cutin", ("cutin",))):
+            if not spec[key]:
+                continue
+            given = [images.get(k) for k in kinds]
+            if not any(given):
+                paths = [self._texture_file(ident, k) + ".nltx" for k in kinds]
+                if not all((self.mod / "files" / p).is_file() for p in paths):
+                    raise CreatorError("Choose a picture for the %s, or switch it off."
+                                       % ("portrait" if key == "portrait" else "cut-in"))
+                files.update({p: None for p in paths})
+                continue
+            for kind, data in zip(kinds, given):
+                wide, high = IMAGES[kind]
+                try:
+                    data = base64.b64decode(data, validate=True)
+                    if len(data) != wide * high * 4:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise CreatorError("The picture could not be read. Choose it again.") from None
+                if kind == "cutin":
+                    made = texture.write_pixels(wide, high, texture.swap_red_blue(data))
+                else:
+                    # One copy per color, at the places the game expects them.
+                    step, edge, size = (340, 1, (2048, 512)) if kind == "portrait" else (85, 7, (512, 128))
+                    made = texture.write_cells(size, texture.swap_red_blue(data), wide,
+                                               [edge + step * n for n in range(MAX_PORTRAIT_COLORS)], edge)
+                files[self._texture_file(ident, kind) + ".nltx"] = made
+        return files
+
+    def _texture_rows(self, spec, ident, wish):
+        first = _slots(wish)[1]
+        out = {}
+
+        def add(number, kind, resident, size):
+            name = self._texture_file(ident, kind)
+            tag = "TEX_ID_D7CC_%d_%s" % (ident, kind.upper()) + ("_%d" % number if kind == "cutin" else "")
+            out["texture/%d_%s.json" % (number, tag)] = {
+                "id": number, "enumName": tag, "comment": tag, "fileName": {lang: name for lang in LANGS},
+                "isResident": resident, "width": size[0], "height": size[1],
+                "version": 0, "region": 0, "product": 0, "platform": 0}
+        if spec["portrait"]:
+            add(first, "portrait", 1, (0, 0))
+            add(first + 1, "small", 1, (0, 0))
+        if spec["cutin"]:
+            for n in range(self._picture_colors(spec)):
+                add(first + 2 + n, "cutin", 0, IMAGES["cutin"])
+        return out
+
+    def _picture_colors(self, spec):
+        """How many color variants our own pictures have to serve."""
+        if _look(spec["look"]):
+            return 1
+        return max(min(self._colors(self.tables["character"][spec["base"]]), MAX_PORTRAIT_COLORS), spec["color"] + 1)
 
     def build(self, spec, ident, wish):
         """Return {path inside databases/: row} for a checked spec."""
@@ -454,6 +705,13 @@ class Game:
             row["feature"].append(FEATURE_UNIQUE)
         for key in list(NUMBERS) + list(LISTS):
             row[key] = spec[key]
+        if _look(spec["look"]):
+            row.update(modelID=_model_id(ident), colorID=0)
+        face, first = _slots(wish)
+        if spec["portrait"]:
+            row["windowFaceID"] = face
+        if spec["cutin"]:
+            row["cutInID"] = first + 2
 
         old = self.tables["characlass"][base["classID"]]
         levels = {e["ID"]: e["learnLv"] for e in old["evility"]}
@@ -503,10 +761,31 @@ class Game:
         write_atomic(path, new.encode("latin-1"))
 
     def _own_files(self, ident, wish):
-        for table, number in (("character", ident), ("characlass", ident), ("charahelp", ident), ("wish", wish)):
+        first = _slots(wish)[1]
+        rows = [("character", ident), ("characlass", ident), ("charahelp", ident), ("wish", wish)]
+        rows += [(table, _model_id(ident)) for table in ("model", "modelinfo", "modelsequence")]
+        rows += [("texture", first + n) for n in range(TEXTURE_SLOTS)]
+        for table, number in rows:
             yield from (self.mod / "databases" / table).glob("%d_*.json" % number)
+        yield from (self.mod / "files/data/texture").glob("d7cc_%d_*.nltx" % ident)
+        yield from (self.mod / ("files/data/model/character/d7cc_%d" % ident)).glob("*.n*")
 
-    def save(self, spec, ident=None):
+    def _ini_edit(self, text, entry):
+        """The Overlord settings with every line one of our characters needs."""
+        ident, wish, spec = entry["id"], entry["wish"], entry["spec"]
+        face, first = _slots(wish)
+        text = ini_set(text, "Recruit", wish, "%d,%s" % (ident, spec["level"]), spec["name"])
+        count = self._picture_colors(spec)
+        if spec["portrait"]:
+            text = ini_set(text, "PortraitAtlas", face, "%d,%d,%d,%d" % (PORTRAIT_DONOR, first, first + 1, count),
+                           spec["name"])
+        else:
+            text = ini_remove(text, "PortraitAtlas", face)
+        if _look(spec["look"]) or spec["portrait"] or spec["cutin"]:
+            return ini_set(text, "PaletteMenu", ident, str(count), spec["name"])
+        return ini_remove(text, "PaletteMenu", ident)
+
+    def save(self, spec, ident=None, images=None):
         """Create (ident None) or update a character. Returns its entry."""
         with self.lock:
             entries = self.manifest()
@@ -521,13 +800,22 @@ class Game:
                 wish = entries[ident]["wish"]
             else:
                 raise CreatorError("That character no longer exists.")
-            files = self.build(spec, ident, wish)
-            entries[ident] = {"id": ident, "wish": wish, "spec": spec}
+            rows, files = self.build(spec, ident, wish), self._pictures(spec, ident, images)
+            rows.update(self._texture_rows(spec, ident, wish))
+            if _look(spec["look"]):
+                more, extra = self._build_look(spec, ident)
+                rows.update(more)
+                files.update(extra)
+            data = {"databases/" + name: json_bytes(row) for name, row in rows.items()}
+            data.update({"files/" + name: content for name, content in files.items()})
+            entries[ident] = entry = {"id": ident, "wish": wish, "spec": spec, "files": sorted(data)}
+            new_ini = self._ini_edit(ini, entry)
             # The manifest goes first: it is what lets us clean up if a later step fails.
             self._write_manifest(entries)
-            keep = {self.mod / "databases" / name for name in files}
-            for name, row in files.items():
-                write_atomic(self.mod / "databases" / name, json_bytes(row))
+            keep = {self.mod / name for name in data}
+            for name, content in data.items():
+                if content is not None:  # None: a picture that stays as it is
+                    write_atomic(self.mod / name, content)
             for path in list(self._own_files(ident, wish)):
                 if path not in keep:
                     path.unlink()
@@ -536,8 +824,8 @@ class Game:
             if enabled.is_file():
                 text = read_text(enabled)
                 self._edit(ENABLED, text, enabled_add(text, MOD))
-            self._edit(INI, ini, recruit_set(ini, wish, ident, spec["level"], spec["name"]))
-            return entries[ident]
+            self._edit(INI, ini, new_ini)
+            return entry
 
     def remove(self, ident):
         with self.lock:
@@ -547,16 +835,22 @@ class Game:
                 raise CreatorError("That character no longer exists.")
             ini = self._ini_text()
             if ini is not None:
-                self._edit(INI, ini, recruit_remove(ini, entry["wish"]))
+                new = ini_remove(ini, "Recruit", entry["wish"])
+                new = ini_remove(new, "PortraitAtlas", _slots(entry["wish"])[0])
+                self._edit(INI, ini, ini_remove(new, "PaletteMenu", ident))
             for path in list(self._own_files(ident, entry["wish"])):
                 path.unlink()
+            try:
+                (self.mod / ("files/data/model/character/d7cc_%d" % ident)).rmdir()
+            except OSError:
+                pass  # never made, or holds something that is not ours
             self._write_manifest(entries)
 
     def characters(self):
         """Our characters with anything that stops them from working."""
         entries = self.manifest()
         others = self.other_mod_ids()
-        rules = recruit_rules(self._ini_text() or "")
+        ini = self._ini_text() or ""
         enabled = self.folder / ENABLED
         listed = not enabled.is_file() or MOD in [l.strip() for l in read_text(enabled).splitlines()]
         out = []
@@ -565,11 +859,20 @@ class Game:
             clash = {others[t][ident] for t in ("character", "characlass", "charahelp") if ident in others[t]}
             if wish in others["wish"]:
                 clash.add(others["wish"][wish])
+            clash |= {others[t][_model_id(ident)] for t in ("model", "modelinfo", "modelsequence")
+                      if _model_id(ident) in others[t]}
+            clash |= {others["texture"][_slots(wish)[1] + n] for n in range(TEXTURE_SLOTS)
+                      if _slots(wish)[1] + n in others["texture"]}
             if clash:
                 problems.append("Uses the same ID as the mod %s." % ", ".join(sorted(clash)))
-            if len(list(self._own_files(ident, wish))) < 4:
+            if len(list(self._own_files(ident, wish))) < 4 or \
+                    not all((self.mod / name).is_file() for name in entry["files"]):
                 problems.append("Some of its files are missing. Save it again.")
-            if not listed or rules.get(wish, (None,))[0] != ident:
+            try:
+                ready = listed and self._ini_edit(ini, entry) == ini
+            except KeyError:
+                ready = True  # the base is gone, which is reported below
+            if not ready:
                 problems.append("Not switched on in the mod's settings (a mod update can reset them). "
                                 "Save it again.")
             try:

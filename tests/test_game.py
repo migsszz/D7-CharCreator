@@ -169,9 +169,9 @@ class Checks(Case):
 
 class Text(unittest.TestCase):
     def test_recruit_without_section(self):
-        text = g.recruit_set("[A]\nx=1", 1910, 12000, 5, "Bad]\n[name")
+        text = g.ini_set("[A]\nx=1", "Recruit", 1910, "12000,5", "Bad]\n[name")
         self.assertEqual(text, "[A]\nx=1\n\n[Recruit]\n; d7cc 1910 Badname\n1910=12000,5\n")
-        self.assertEqual(g.recruit_set(text, 1910, 12000, 5, "Bob"), text)
+        self.assertEqual(g.ini_set(text, "Recruit", 1910, "12000,5", "Bob"), text)
 
     def test_enabled_is_added_once(self):
         self.assertEqual(g.enabled_add("a\nd7cc_characters\n", g.MOD), "a\nd7cc_characters\n")

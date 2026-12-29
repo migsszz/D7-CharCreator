@@ -1,9 +1,13 @@
 """Builds a tiny made-up game folder. No real game data is used in the tests."""
 import struct
+from array import array
 from pathlib import Path
 
 from d7cc import game as g
 from d7cc import tables as t
+from d7cc import texture as x
+from d7cc.archive import pack
+from d7cc.model import Mesh, Model
 
 
 def i32(*values):
@@ -48,10 +52,127 @@ def table(rows):
     return i32(len(rows)) + b"".join(i32(len(r)) + r for r in rows)
 
 
-def model(ident, colors):
-    names = b"".join(text("t%d" % i if i < colors else "") for i in range(24))
-    return (i32(ident) + text("MODEL") + text("") * 3 + i32(0, 0, 0) + i32(0) + i32(0)
-            + i32(1) + text("folder") + i32(0, 0) + names + i32(*[0] * 28))
+FOLDER = "data/model/character/hero/"
+
+
+def model(ident, colors, name="hero"):
+    files = [["%s_%s_%d.nltx" % (name, part, i) if i < colors else "" for i in range(24)] for part in ("other", "base")]
+    info = b"".join(text(FOLDER) + i32(0, 0) + b"".join(map(text, f)) for f in files)
+    return (i32(ident) + text("MODEL") + text("") + text(FOLDER + name + ".nmbm") + text("a.nmbs") + i32(2, 110, 0)
+            + i32(0) + i32(0) + i32(2) + info + i32(*[0] * 28))
+
+
+# ---- a made-up model: a body and hair square in one mesh, a face square in another
+
+def matrix(x=0, y=0, z=0):
+    return struct.pack("<16f", 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1)
+
+
+def chunk(name, body):
+    size = 32 + len(body) + -len(body) % 16
+    return name + struct.pack("<IQIIII", 0, size, 32, len(body), 0, 0) + body.ljust(size - 32, b"\0")
+
+
+def nodes(joints):
+    """joints: (name, parent node, head height)."""
+    records, strings = [], b""
+    size = 32 + 224 * len(joints)
+    for n, (name, parent, height) in enumerate(joints):
+        at = 32 + 224 * n
+        records.append((struct.pack("<HHi2i", n, 0x800, size + len(strings) - at, n, parent)).ljust(160, b"\0")
+                       + matrix(0, -height, 0))
+        strings += name.encode() + b"\0"
+    return struct.pack("<5I2H2I", 0, 32, 3, 0, 160, len(joints), len(joints), 32, 160) + b"".join(records) + strings
+
+
+def square(corners, uvs, bone):
+    """Four vertices and two triangles."""
+    return [struct.pack("<3f", *c) for c in corners], [struct.pack("<2e", *u) for u in uvs], bone
+
+
+def mesh(squares, shapes, kind=0x3B):
+    spots = b"".join(c for s in squares for c in s[0])
+    uvs = b"".join(u for s in squares for u in s[1])
+    bones = b"".join(bytes([s[2], 0, 0, 0]) * 4 for s in squares)
+    count = 4 * len(squares)
+    colors = b"\xff" * 4 * count if kind == 0x3B else b""
+    streams = [spots, colors, struct.pack("<3f", 0, 0, 1) * count, uvs, struct.pack("<4e", 1, 0, 0, 0) * count, bones]
+    return Mesh(streams, shapes, struct.pack("<I6f3If", 2, *[0] * 10), kind)
+
+
+def nmb(name, height, shape_names=("BS_Close", "Look_Up"), hair_joint="Hair1", kind=0x3B):
+    out = Model.__new__(Model)
+    out.data = b"NMB\0" + bytes(28)
+    material = lambda part: {"name": ("M_%s_%s" % (name, part)).encode(), "flags": 549, "kind": 59,
+                             "technique": b"T", "params": [(7, b"p_color", struct.pack("<3f", 1, 1, 1)),
+                                                           (10, b"Sampler", ("%s_%s_0.nltx" % (name, part)).encode())]}
+    out.materials = [material("other"), material("base")]
+    quad = [0, 1, 2, 2, 1, 3]
+    flat = lambda y, u: ([(0, y, 0), (1, y, 0), (0, y + 1, 0), (1, y + 1, 0)], [(u, 0), (u + .49, 0), (u, 1), (u + .49, 1)])
+    moved = [[(0, struct.pack("<9f", 0, n + 1, *[0] * 7))] for n in range(len(shape_names))]
+    out.meshes = [mesh([square(*flat(0, 0), 0), square(*flat(height, .5), 2)], [[] for _ in shape_names], kind),
+                  mesh([square(*flat(height, 0), 1)], moved, kind)]
+    out.indices = [array("H", quad + [i + 4 for i in quad]), array("H", quad)]
+    out.draws = [(0, 3, 0, 12, 0), (1, 4, 1, 6, 0)]
+    out.mesh_draws = [(0, 1), (1, 1)]
+    out.shape_names = [(bytes(8), b"BlendShape")] + [(bytes(8), n.encode()) for n in shape_names]
+    out.shape_ids = list(range(1, len(shape_names) + 1))
+    joints = [("Root", -1, 0), ("Head_M", 0, height), (hair_joint, 1, height)]
+    out.chunks = [(n, chunk(n, body)) for n, body in ((b"INFO", bytes(16)), (b"MATE", b""), (b"CLUS", b""),
+                                                      (b"MESH", b""), (b"NODE", nodes(joints)), (b"EOFC", b""))]
+    out.tail = b""
+    return out.write()
+
+
+RED, BLUE, SKIN = 0xF800, 0x001F, 0xFF38
+
+
+def paint(left, right):
+    """A 32x32 texture with one color on each half, as a game file."""
+    data, size = b"", 32
+    for _ in range(6):
+        blocks = max(1, size // 4)
+        for _y in range(blocks):
+            for bx in range(blocks):
+                color = left if bx < max(1, blocks // 2) else right
+                data += struct.pack("<HHI", color, color, 0)
+        size //= 2
+    body = pack(data, 9)
+    return x._header(x.BC1, False, 32, 32, 6, len(data), len(body)) + body
+
+
+def wrapped(data):
+    return b"\1\0\0\0\xff\xff\xff\xff\x0c\0\0\0" + pack(data, 9)
+
+
+def assets():
+    """Game files: the hero's (red coat, blue hair) and the mage's (the other way round)."""
+    out = {FOLDER + "hero.nmbm": wrapped(nmb("hero", 2)),
+           FOLDER + "mage.nmbm": wrapped(nmb("mage", 5, ("Look_Up", "BS_Extra"), "MageHair", 0x33))}
+    for name, coat, hair in (("hero", RED, BLUE), ("mage", BLUE, RED)):
+        for n in range(4):
+            out[FOLDER + "%s_other_%d.nltx" % (name, n)] = paint(coat, hair)
+            out[FOLDER + "%s_base_%d.nltx" % (name, n)] = paint(SKIN, SKIN)
+    return out
+
+
+def archive(files):
+    names, index, data = b"", b"", b""
+    start = 40 + 48 * len(files)
+    total = sum(len(n) + 1 for n in files)
+    for name, content in files.items():
+        index += struct.pack("<6Q", 1, len(names), len(content), len(content), start + total + len(data), 0)
+        names += name.encode() + b"\0"
+        data += content
+    return b"FAFULLFS" + struct.pack("<4Q", len(files), start, total, 40) + index + names + data
+
+
+def modelinfo(ident):
+    value = text("p_depth") + i32(0) + i32(1) + struct.pack("<f", 0.1)
+    return (i32(ident, -1) + text("0") + text("hero") + i32(2) + text("") + struct.pack("<f", 1.5)
+            + i32(1) + i32(1) + i32(1) + text("Eyebrow") + i32(1) + value
+            + struct.pack("<4f", 0, 0, 0, 24) + i32(0) + text("Weapon1_R") + i32(1, 1) + struct.pack("<f", 1)
+            + i32(0, 0, 0, 0))
 
 
 def evility(ident, name, help_text="", enemy=0, value=25):
@@ -72,7 +193,7 @@ HERO = dict(ID=10, enumName="CHARA_HERO", name="Hero", tribalName="Brave", refID
             personal=[0], version=100)
 MAGE = dict(HERO, ID=1011, enumName="CHARA_MAGE", name="Mage", classID=1010, helpID=1010, feature=[3],
             evility=[{"ID": 0, "learnLv": 0}], act=[{"ID": 501, "learnLv": 1}], colorID=2, jobRank=0,
-            charaRank=1, personal=[1010, 1011], uniqueEvilityID=3)
+            charaRank=1, personal=[1010, 1011], uniqueEvilityID=3, modelID=101)
 
 INI = ("; settings\r\n[Recruit]\r\n; caf\xe9\r\n1200=10,max\r\n;1210=11,max\r\n\r\n"
        "; next section\r\n[Other]\r\n1910=5\r\n")
@@ -86,7 +207,9 @@ def tables(extra_characters=()):
         "character": table([fields(t.CHARACTER, c) for c in (HERO, MAGE) + tuple(extra_characters)]),
         "characlass": table([klass(10, [{"ID": 2, "learnLv": 77}]), klass(1010, [{"ID": 2, "learnLv": 50}])]),
         "charahelp": table([help_row(10), help_row(1010)]),
-        "model": table([model(100, 4)]),
+        "model": table([model(100, 4), model(101, 4, "mage")]),
+        "modelinfo": table([modelinfo(100)]),
+        "modelsequence": table([i32(100, *[0] * 4, *range(20))]),
         "evility": table([evility(1, "Main"), evility(2, "Boost", "Gain <effect 1 1>%, up to <maxValue 1> (<cond 1 1 1>)."),
                           evility(3, "Magic"), evility(4, "Boss only", enemy=1)]),
         "act": table([act(500, "Slash"), act(501, "Fire"), act(502, "Unused")]),
@@ -102,6 +225,14 @@ def make_game(folder):
     (folder / "Disgaea7.exe").write_bytes(b"")
     for name, data in tables().items():
         (folder / g.TABLE_DIR / (name + ".dat")).write_bytes(data)
+    # Half of the files come from the game's archive, half from a mod.
+    files = assets()
+    loose = {n: d for n, d in files.items() if "mage" in n}
+    (folder / "data.dat").write_bytes(archive({n: d for n, d in files.items() if n not in loose}))
+    for name, data in loose.items():
+        path = folder / "mods/overlord_edition/files" / name.replace("mage_other", "Mage_Other")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
     (folder / g.INI).write_bytes(INI.encode("latin-1"))
     (folder / g.ENABLED).write_bytes(b"# list\r\noverlord_edition")
     return folder

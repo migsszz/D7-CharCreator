@@ -2,7 +2,7 @@
 const token = document.querySelector("meta[name=d7cc-token]").content;
 const view = document.getElementById("view");
 const messageBox = document.getElementById("message");
-let data = null, state = null, dirty = false, messageTimer;
+let data = null, state = null, dirty = false, messageTimer, viewer = null;
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -47,6 +47,7 @@ const leave = () => !dirty || confirm("Discard your unsaved changes?");
 window.addEventListener("beforeunload", event => { if (dirty) event.preventDefault(); });
 
 function show(...nodes) {
+  if (viewer) { viewer.close(); viewer = null; }
   view.replaceChildren(...nodes.filter(Boolean));
   window.scrollTo(0, 0);
 }
@@ -126,13 +127,153 @@ function chooseBase() {
   all.onchange = box.refresh;
   show(el("div", { className: "row" }, el("h2", { className: "grow" }, "Choose a starting character"),
       el("button", { className: "quiet", onclick: homeView }, "Cancel")),
-    el("section", {}, el("p", {}, "Your character uses this one's model, animations, portrait and voice. You can change the rest."), box.node));
+    el("section", {}, el("p", {}, "Your character gets this one's body, animations and voice. You can change the hair, face, colors, pictures, stats and skills."), box.node));
   box.input.focus();
 }
 
 async function edit(c) {
   const t = await api(`/api/template?base=${c.spec.base}`);
   editor(c.id, structuredClone(c.spec), t.colors, c.baseName);
+}
+
+const HEADINGS = { skin: "Skin", hair: "Hair and headgear", face: "Face", body: "Outfit and body" };
+
+// The model preview with parts, colors and size.
+function lookSection(spec, colors, touch) {
+  const look = spec.look;
+  const canvas = el("canvas", { className: "stage", tabIndex: 0, "aria-label": "3D preview. Arrow keys turn it, plus and minus zoom." });
+  const note = el("p", { className: "stage-note" }, "Loading the model...");
+  const swatches = el("div", {}), parts = el("div", {});
+  let model = null, asked = 0, frame = 0;
+  const nameOf = id => { const b = data.bases.find(x => x.id === id); return b ? b.name : `ID ${id}`; };
+
+  const paint = () => {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => { if (viewer && model) viewer.setColors(look.colors); });
+  };
+  const load = async keepView => {
+    const turn = ++asked;
+    note.hidden = false;
+    note.textContent = "Loading the model...";
+    try {
+      const fresh = await api("/api/preview", { spec: { base: spec.base, color: spec.color, look } });
+      if (turn !== asked || !canvas.isConnected) return true;
+      if (!viewer) viewer = new Viewer(canvas);
+      const known = part => fresh.swatches.filter(s => s.part === part).map(s => s.color);
+      for (const part of Object.keys(look.colors)) {
+        // Colors of a part that is gone would stop the character from saving.
+        const kept = Object.entries(look.colors[part]).filter(([old]) => known(part).includes(old));
+        if (kept.length) look.colors[part] = Object.fromEntries(kept); else delete look.colors[part];
+      }
+      model = fresh;
+      viewer.setModel(model, keepView);
+      note.hidden = true;
+      drawSwatches(); drawParts(); paint();
+      return true;
+    } catch (error) {
+      if (turn !== asked) return true;
+      if (keepView) { note.hidden = true; say(error.message, true); return false; }
+      note.textContent = error.message;
+      drawSwatches(); drawParts();
+      return false;
+    }
+  };
+
+  const change = (items, color) => {
+    for (const s of items) {
+      const own = look.colors[s.part] = look.colors[s.part] || {};
+      if (color && color !== s.color) own[s.color] = color; else delete own[s.color];
+      if (!Object.keys(own).length) delete look.colors[s.part];
+    }
+    touch(); paint();
+  };
+  const drawSwatches = () => {
+    if (!model) return swatches.replaceChildren();
+    const groups = [["skin", model.swatches.filter(s => s.skin)]].concat(["hair", "face", "body"].map(p => [p, model.swatches.filter(s => s.part === p && !s.skin)]));
+    swatches.replaceChildren(...groups.filter(([, items]) => items.length).map(([key, items]) =>
+      el("div", { className: "group" }, el("h4", {}, HEADINGS[key]), el("div", { className: "swatches" },
+        ...(key === "skin" ? [items] : items.map(i => [i])).map((some, n) => {
+          const first = some.find(s => s.part === "face") || some[0];
+          const now = (look.colors[first.part] || {})[first.color];
+          const reset = el("button", { type: "button", className: "undo", hidden: !now, "aria-label": `Undo ${HEADINGS[key]} color ${n + 1}`, title: "Undo", onclick: () => { change(some, null); drawSwatches(); } }, "×");
+          return el("span", { className: "swatch" },
+            el("input", { type: "color", value: now || first.color, "aria-label": `${HEADINGS[key]} color ${n + 1}`,
+              oninput: e => { change(some, e.target.value); reset.hidden = e.target.value === first.color; } }), reset);
+        })))),
+      Object.keys(look.colors).length ? el("button", { type: "button", className: "quiet", style: "margin-top:12px", onclick: () => { look.colors = {}; touch(); paint(); drawSwatches(); } }, "Undo all colors") : "");
+  };
+
+  const setPart = async (part, value) => {
+    const before = structuredClone(look);
+    look[part] = value;
+    delete look.colors[part];
+    if (await load(true)) touch(); else { Object.assign(look, before); drawParts(); }
+  };
+  const partRow = part => {
+    const value = look[part], title = part === "hair" ? "Hair" : "Face";
+    const box = picker(() => data.bases.filter(b => b.id !== spec.base && b.tier === 0), "Search by name, title or ID",
+      b => [el("strong", {}, b.name), " ", el("span", { className: "soft" }, `${b.title} · ID ${b.id}`)],
+      b => act(() => setPart(part, b.id))());
+    return el("div", { className: "part" },
+      el("div", { className: "row" }, el("div", { className: "grow" }, el("strong", {}, title), " ",
+          el("span", { className: "soft" }, value === "own" ? "as on this body" : `from ${nameOf(value)}`)),
+        value === "own" ? null : el("button", { type: "button", className: "quiet", onclick: act(() => setPart(part, "own")) }, "Undo")),
+      el("details", {}, el("summary", {}, `Take the ${part} from someone else`), box.node));
+  };
+  const drawParts = () => {
+    data.bases.forEach(b => searchable(b, b.name, b.title, String(b.id)));
+    parts.replaceChildren(...(model ? [partRow("hair"), partRow("face")] : []));
+  };
+
+  const color = el("select", { onchange: e => { spec.color = Number(e.target.value); touch(); load(true); } },
+    ...Array.from({ length: colors }, (_, i) => el("option", { value: i, selected: i === spec.color }, `Color ${i + 1}`)));
+  const size = el("input", { type: "number", min: 25, max: 400, step: 1, value: look.size,
+    oninput: e => { look.size = e.target.value === "" ? null : Number(e.target.value); touch(); } });
+  const view = kind => el("button", { type: "button", className: "quiet", onclick: () => { if (model) viewer.look(kind); } }, kind === "face" ? "Face" : "Whole body");
+  const node = el("section", {}, el("h3", {}, "Look"), el("div", { className: "look" },
+    el("div", {}, el("div", { className: "stage-box" }, canvas, note),
+      el("div", { className: "row", style: "margin-top:8px" }, view("body"), view("face"), el("span", { className: "soft" }, "Drag to turn, scroll to zoom, Shift and drag to move."))),
+    el("div", {},
+      el("div", { className: "two" }, el("label", { className: "field" }, "Color set from the game", color), el("label", { className: "field" }, "Size (%)", size)),
+      swatches,
+      el("div", { className: "group" }, el("h4", {}, "Parts (experimental)"),
+        el("p", { className: "soft" }, "Swapped hair moves stiffly with the head. Parts from a very different body may not fit, so check the preview from all sides."), parts))));
+  return { node, load };
+}
+
+// The portrait or cut-in: from the 3D view, a file, or what was saved before.
+function pictureBox(id, spec, key, title, note, size, touch) {
+  let fresh = false, saved = spec[key];
+  const picture = new Picture(...size, () => { fresh = true; touch(); });
+  const zoom = el("input", { type: "range", min: 50, max: 400, value: 100, "aria-label": `${title} zoom`, oninput: e => { if (picture.source) picture.setZoom(e.target.value / 100); } });
+  const tools = el("label", { className: "field", hidden: true }, "Zoom (drag the picture to move it)", zoom);
+  const body = el("div", {});
+  const use = source => { zoom.value = 100; tools.hidden = false; spec[key] = true; picture.set(source); draw(); };
+  const file = el("input", { type: "file", accept: "image/png,image/jpeg,image/webp", hidden: true, onchange: act(async () => {
+    const chosen = file.files[0];
+    file.value = "";
+    if (!chosen) return;
+    let image;
+    try { image = await createImageBitmap(chosen); } catch { throw new Error("That file is not a picture this browser can open."); }
+    use(image);
+  }) });
+  const draw = () => {
+    body.replaceChildren(...[spec[key] ? picture.canvas : null, spec[key] ? tools : null].filter(Boolean));
+    off.hidden = !spec[key];
+  };
+  const off = el("button", { type: "button", className: "quiet", onclick: () => { spec[key] = false; fresh = false; saved = false; picture.source = null; tools.hidden = true; touch(); draw(); } }, "Use the original");
+  if (saved && id) api(`/api/image?id=${id}&kind=${key}`).then(r => { if (!picture.source) picture.show(fromBase64(r.data)); }).catch(error => say(error.message, true));
+  draw();
+  return {
+    node: el("div", { className: "group" }, el("h4", {}, title), el("p", { className: "soft" }, note), body,
+      el("div", { className: "row", style: "margin-top:8px" },
+        el("button", { type: "button", className: "quiet", onclick: () => {
+          if (!viewer || !viewer.model) return say("The model is not loaded.", true);
+          use(viewer.snapshot(size[0] * 2, size[1] * 2));
+        } }, "Use the 3D view"),
+        el("button", { type: "button", className: "quiet", onclick: () => file.click() }, "Choose a picture"), file, off)),
+    images: () => !spec[key] || !fresh ? {} : key === "portrait" ? { portrait: picture.rgba(), small: picture.small(25, 72) } : { [key]: picture.rgba() },
+  };
 }
 
 function editor(id, spec, colors, baseName) {
@@ -146,8 +287,9 @@ function editor(id, spec, colors, baseName) {
     type: "text", value: holder[key], maxLength: max, oninput: e => { holder[key] = e.target.value; touch(); } }));
 
   const title = el("h2", { className: "grow" }, id ? `Edit ${spec.name}` : "New character");
-  const color = el("select", { onchange: e => { spec.color = Number(e.target.value); touch(); } },
-    ...Array.from({ length: colors }, (_, i) => el("option", { value: i, selected: i === spec.color }, `Color ${i + 1}`)));
+  const look = lookSection(spec, colors, touch);
+  const portrait = pictureBox(id, spec, "portrait", "Portrait", "Shown in dialogue, battle and lists. 338 × 338 pixels, a clear background looks best.", [338, 338], touch);
+  const cutin = pictureBox(id, spec, "cutin", "Cut-in", "The tall picture shown for special moves. 336 × 1080 pixels.", [336, 1080], touch);
 
   const statGroup = key => el("div", { className: "group" }, el("h4", {}, { baseParam: "Base stats", equipRateParam: "Aptitudes (%)",
       attributeRate: "Element resistances (%)", weaponResist: "Weapon resistances (%)", weaponMastarly: "Masteries (%)" }[key]),
@@ -206,8 +348,10 @@ function editor(id, spec, colors, baseName) {
   const cancel = () => { if (leave()) act(home)(); };
   show(el("div", { className: "row" }, title, el("span", { className: "soft" }, `Based on ${baseName}`)),
     el("section", {}, el("h3", {}, "Identity"),
-      el("div", { className: "two" }, textField("Name", spec, "name", 32), textField("Title", spec, "title", 32), field("Color", color)),
+      el("div", { className: "two" }, textField("Name", spec, "name", 32), textField("Title", spec, "title", 32)),
       ...[0, 1, 2].map(i => el("div", { style: "margin-bottom:8px" }, textField(`Description line ${i + 1}`, spec.description, i, 60)))),
+    look.node,
+    el("section", {}, el("h3", {}, "Pictures"), el("div", { className: "pictures" }, portrait.node, cutin.node)),
     el("section", {}, el("h3", {}, "Stats"),
       el("div", { className: "group" }, el("h4", {}, "HP and SP"), numberGrid(["baseHP", "baseSP"])),
       statGroup("baseParam"), statGroup("equipRateParam"),
@@ -223,10 +367,11 @@ function editor(id, spec, colors, baseName) {
     el("div", { className: "bar" }, el("div", { className: "row" }, el("span", { className: "soft grow" }, "Close the game before saving."),
       el("button", { className: "quiet", onclick: cancel }, "Cancel"),
       el("button", { onclick: act(async () => {
-        const saved = await api("/api/save", { id, spec });
+        const saved = await api("/api/save", { id, spec, images: { ...portrait.images(), ...cutin.images() } });
         await home();
         say(`${saved.spec.name} was saved. Start the game and look for "Recruit ${saved.spec.name}" in the Dark Assembly.`);
       }) }, id ? "Save changes" : "Create character"))));
+  look.load(false);
 }
 
 document.getElementById("change").onclick = act(async () => {

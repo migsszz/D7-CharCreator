@@ -1,4 +1,5 @@
 """Local web server for the page. Only this computer can reach it."""
+import base64
 import json
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -6,10 +7,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import game as g
+from .archive import AssetError
 
 WEB = Path(__file__).parent / "web"
-STATIC = {"/app.js": "text/javascript", "/style.css": "text/css"}
-MAX_BODY = 1 << 20
+STATIC = {"/app.js": "text/javascript", "/look.js": "text/javascript", "/style.css": "text/css"}
+MAX_BODY = 8 << 20  # room for the pictures
 
 
 class App:
@@ -63,6 +65,12 @@ class App:
             except (KeyError, ValueError):
                 raise g.CreatorError("Choose a base character.") from None
             return self.need().template(base)
+        if path == "/api/image":
+            try:
+                ident, kind = int(query["id"][0]), query["kind"][0]
+            except (KeyError, ValueError):
+                raise g.CreatorError("There is no such picture.") from None
+            return {"data": base64.b64encode(self.need().image(ident, kind)).decode("ascii")}
         return None
 
     # POST
@@ -74,7 +82,9 @@ class App:
             self.open(self.need().folder)
             return {}
         if path == "/api/save":
-            return self.need().save(body.get("spec"), body.get("id"))
+            return self.need().save(body.get("spec"), body.get("id"), body.get("images"))
+        if path == "/api/preview":
+            return self.need().preview(body.get("spec"))
         if path == "/api/remove":
             self.need().remove(body.get("id"))
             return {}
@@ -111,7 +121,7 @@ def make_server(app, port=0):
         def run(self, work):
             try:
                 result = work()
-            except g.CreatorError as error:
+            except (g.CreatorError, AssetError) as error:
                 return self.reply(400, {"error": str(error)})
             except PermissionError as error:
                 return self.reply(500, {"error": "Windows did not allow writing %s. Close the game, or run "

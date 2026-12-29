@@ -11,7 +11,7 @@ class Tables(unittest.TestCase):
         self.assertEqual(hero["name"]["en"], "Hero")
         self.assertEqual(hero["width"], 0.8)
         self.assertEqual(hero["attributeRate"], [0, 25, -50, 0])
-        self.assertEqual(data["model"][100]["colors"], 4)
+        self.assertEqual(sum(map(bool, data["model"][100]["textureInfo"][0]["fileName"])), 4)
         self.assertEqual(data["act"][500]["name"]["en"], "Slash")
         self.assertEqual(data["wish"][1200]["name"]["en"], "Recruit")
 
