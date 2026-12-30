@@ -81,3 +81,12 @@ input[type=range] { padding: 0; }
 .choice details { margin: 4px 0 8px; }
 .choice input[type=number] { width: 11em; padding: 4px 8px; }
 .choice select { width: auto; padding: 4px 8px; }
+.tools { margin: 8px 0; gap: 8px; }
+.tools button { padding: 5px 10px; }
+.part .file { overflow-wrap: anywhere; }
+.sliders { margin: 10px 0; }
+.slider { display: grid; grid-template-columns: 84px minmax(0, 1fr) 76px; gap: 8px; align-items: center; margin-top: 4px; }
+.slider input[type=number] { padding: 4px 6px; }
+.stage-box.donor { height: 360px; margin: 8px 0; }
+.stage-box[hidden] { display: none; }
+@media (min-width: 761px) { .look > div:first-child { position: sticky; top: 12px; align-self: start; } }

@@ -23,6 +23,7 @@ from array import array
 
 from . import effects
 from .archive import DAMAGE, AssetError, unpack
+from .looks import turned
 from .texture import raw_levels
 
 MAGIC = b"DISGAEA6MAPVER10"
@@ -40,15 +41,6 @@ MAX_MODELS = 80
 def game_path(name, end):
     """Maps name the files they were made from: artwork\\model\\x.tga is data/model/x.nltx."""
     return posixpath.splitext(name.replace("\\", "/").replace("artwork", "data"))[0] + end
-
-
-def turned(spot, turn):
-    """Around x, then y, then z, like everywhere in the game."""
-    x, y, z = spot
-    a, b, c = (math.radians(t) for t in turn)
-    y, z = y * math.cos(a) - z * math.sin(a), y * math.sin(a) + z * math.cos(a)
-    x, z = x * math.cos(b) + z * math.sin(b), z * math.cos(b) - x * math.sin(b)
-    return x * math.cos(c) - y * math.sin(c), x * math.sin(c) + y * math.cos(c), z
 
 
 def chunks(data):

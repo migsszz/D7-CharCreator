@@ -11,6 +11,9 @@ A new character starts as a copy of one that is already in the game. You choose:
   voices, enemies, damage numbers, fades, shakes, blur and color filters, and with the light and fog of
   the map, seen through the camera of the game or your own
 - body, hair and face from any other character (experimental)
+- single pieces, such as shoulder armor, collars or belts: hide them, move, turn and resize them, or add
+  some from any other character (experimental)
+- your own textures: save them as pictures, paint on them and load them again (experimental)
 - the voice, from any other character or none, with lines to try
 - Hell Mode: any Infernal Treasure in the game, or none (see below)
 - your own portrait and cut-in, from a picture file or straight from the 3D view, in any pose
@@ -26,6 +29,25 @@ A new character starts as a copy of one that is already in the game. You choose:
 - A character who already joined you keeps the treasure they have. Set it before you recruit them.
 - The seven heroes' treasures also have a special attack in the game. The creator does not add it.
 - If it stays locked, the game's own bill "Freely Use Infernal Treasures!" can give a treasure to any character.
+
+## Pieces and textures
+
+- Under **Look > Pieces**, switch on "Click the character to choose its pieces" and click. Chosen pieces turn orange.
+  "Move or resize" takes them off as a group with its own sliders.
+- "Add pieces from someone else" shows a second character to click on. Added pieces get their own colors.
+- A piece is whatever the game's artists left loose. What is one with the body cannot be taken off alone. Very
+  small pieces go with the larger one next to them.
+- Added pieces follow the same joints as on the original. If one bends oddly, choose a single joint under
+  "Moves with". Pieces from monsters usually need that, and some moving.
+- Pieces can cut through the body in some moves. Play a few to check.
+- A character can have 8 groups of added pieces.
+- Hiding a piece can show a hole, because the game's models have nothing under some clothes.
+- **Look > Your own textures** saves each texture as a PNG. Paint on it in any image editor, keep its size, and load
+  it. The layout is a second PNG with the outlines of the model, to use as a layer. Places that are see-through in
+  your picture keep the original.
+- A painted texture is final: the color swatches no longer change it. Choose the colors first.
+- The game's texture format holds few colors per 4 × 4 pixels, so very fine details get a little rougher.
+- Painted textures are kept in `mods/d7cc_characters`. Keep your own pictures as well.
 
 ## Good to know about looks
 
@@ -59,7 +81,7 @@ A new character starts as a copy of one that is already in the game. You choose:
 - A scene made for another character only moves the joints that both have.
 - Hand poses for holding weapons are not in the list of moves.
 - A character with a changed look has one color set. "Change Colors" in the game has nothing to offer.
-- New models cannot be made from scratch or imported.
+- New models cannot be made from scratch or imported. You can combine and paint what is in the game.
 
 ## Use it
 

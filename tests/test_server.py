@@ -36,6 +36,13 @@ class Server(Case):
         self.assertEqual(len(json.loads(self.ask("GET", "/api/state")[1])["characters"]), 1)
         self.assertIn("swatches", json.loads(self.ask("POST", "/api/preview", {"spec": spec})[1]))
         self.assertEqual(json.loads(self.ask("POST", "/api/move", {"spec": spec, "move": 10000})[1])["frames"], 3)
+        made = json.loads(self.ask("POST", "/api/texture", {"spec": spec, "name": "hero_other_0.nltx"})[1])
+        self.assertEqual((made["width"], self.ask("POST", "/api/texture", {"spec": spec})[0]), (32, 400))
+        painted = {**spec, "look": {**spec["look"], "paint": ["hero_other_0.nltx"]}}
+        body = {"id": 12000, "spec": painted, "paints": {"hero_other_0.nltx": made["data"]}}
+        self.assertEqual(self.ask("POST", "/api/save", body)[0], 200)
+        self.assertEqual(json.loads(self.ask("GET", "/api/paints?id=12000")[1])["hero_other_0.nltx"], made)
+        self.assertEqual(self.ask("GET", "/api/paints?id=x")[0], 400)
         skills = json.loads(self.ask("POST", "/api/skills", {"spec": spec, "skills": [500]})[1])
         self.assertEqual(skills[0]["name"], "Slash")
         scene = json.loads(self.ask("POST", "/api/effects", {"spec": spec, "move": "501.0"})[1])

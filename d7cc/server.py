@@ -10,9 +10,9 @@ from . import game as g
 from .archive import AssetError
 
 WEB = Path(__file__).parent / "web"
-STATIC = {"/app.js": "text/javascript", "/look.js": "text/javascript", "/sound.js": "text/javascript",
+STATIC = {"/app.js": "text/javascript", "/look.js": "text/javascript", "/sound.js": "text/javascript", "/paint.js": "text/javascript",
           "/style.css": "text/css"}
-MAX_BODY = 8 << 20  # room for the pictures
+MAX_BODY = 64 << 20  # room for the pictures and painted textures
 
 
 class App:
@@ -72,6 +72,11 @@ class App:
             except (KeyError, ValueError):
                 raise g.CreatorError("There is no such picture.") from None
             return {"data": base64.b64encode(self.need().image(ident, kind)).decode("ascii")}
+        if path == "/api/paints":
+            try:
+                return self.need().paints(int(query["id"][0]))
+            except (KeyError, ValueError):
+                raise g.CreatorError("That character no longer exists.") from None
         if path == "/api/treasures":
             return self.need().treasure_list()
         if path == "/api/voices":
@@ -93,7 +98,9 @@ class App:
             self.open(self.need().folder)
             return {}
         if path == "/api/save":
-            return self.need().save(body.get("spec"), body.get("id"), body.get("images"))
+            return self.need().save(body.get("spec"), body.get("id"), body.get("images"), body.get("paints"))
+        if path == "/api/texture":
+            return self.need().texture(body.get("spec"), body.get("name"))
         if path == "/api/preview":
             return self.need().preview(body.get("spec"))
         if path == "/api/skills":

@@ -166,7 +166,8 @@ class Looks(Case):
         return next(s["color"] for s in preview["swatches"] if s["part"] == part and not s["skin"])
 
     def look(self, **changes):
-        return {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {}, **changes}
+        return {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {},
+                "hidden": {}, "added": [], "paint": [], **changes}
 
     def pictures(self):
         make = lambda kind, value: base64.b64encode(bytes([value, 2, 3, 255]) * (g.IMAGES[kind][0] * g.IMAGES[kind][1])).decode()
@@ -234,6 +235,101 @@ class Looks(Case):
         # Alone, a new body needs no model file of its own.
         self.game.save(self.spec(look=self.look(body=1011)), 12000)
         self.assertEqual(self.row("model", 401200000)["modelFileName"], fake.FOLDER + "mage.nmbm")
+
+    def heights(self, mesh):
+        return struct.unpack("<%df" % (mesh.count * 3), mesh.streams[0])[1::3]
+
+    def model(self):
+        return Model(archive.unpack((self.files() / self.row("model", 401200000)["modelFileName"]).read_bytes())[1])
+
+    def item(self, **changes):
+        return {"id": 1, "from": 1011, "pieces": ["b0.0"], "joint": "", "place": [0, 0, 0], "turn": [0, 0, 0],
+                "size": [100, 100, 100], **changes}
+
+    def test_pieces(self):
+        shown = self.game.preview(self.spec())
+        self.assertEqual([(b["part"], b["name"], b["count"]) for b in shown["bits"]],
+                         [("body", "b0.0", 2), ("hair", "h0.4", 2), ("face", "f1.0", 2)])
+        self.assertEqual(struct.unpack("<6H", base64.b64decode(shown["owners"])), (0, 0, 1, 1, 2, 2))
+        self.save(look=self.look(hidden={"hair": ["h0.4"], "body": ["b9.9"]}))
+        self.assertEqual([self.heights(m) for m in self.model().meshes], [(0, 0, 1, 1), (2, 2, 3, 3)])
+        # A mesh without anything left keeps a triangle that covers nothing.
+        self.game.save(self.spec(look=self.look(hidden={"face": ["f1.0"]})), 12000)
+        made = self.model()
+        self.assertEqual([len(i) for i in made.indices], [12, 3])
+        self.assertEqual(len(set(made.indices[1])), 1)
+        self.assertEqual(self.game.characters()[0]["problems"], [])
+
+    def test_added_pieces(self):
+        # The mage's hair belongs to its head, 3 higher than the hero's.
+        shown = self.game.preview(self.spec(look=self.look(added=[self.item(pieces=["h0.4"], place=[50, 0, 0])])))
+        self.assertEqual((shown["partNames"], sorted(b["part"] for b in shown["bits"])),
+                         (["body", "hair", "face", "add1"], ["add1", "body", "face", "hair"]))
+        added = shown["added"][0]
+        self.assertEqual((added["id"], added["count"], added["middle"]), (1, 4, [.5, 2.5, 0]))
+        spots = struct.unpack("<%df" % (len(base64.b64decode(shown["positions"])) // 4), base64.b64decode(shown["positions"]))
+        self.assertEqual(spots[added["first"] * 3:][:12], (0, 2, 0, 1, 2, 0, 0, 3, 0, 1, 3, 0))  # the page moves it
+        # Twice as wide, a quarter turn, half a unit up. The middle is (.5, 2.5).
+        item = self.item(pieces=["h0.4"], place=[0, 50, 0], turn=[0, 0, 90], size=[200, 100, 100], joint="Head_M")
+        entry = self.save(look=self.look(added=[item], colors={"add1": {"#ff0000": "#00ff00"}}))
+        self.assertEqual((self.game.characters()[0]["problems"], entry["spec"]["look"]["added"]), ([], [item]))
+        made = self.model()
+        texts = {made.texture_of(n) for n in range(len(made.materials))}
+        self.assertIn("d7cc_add1_mage_other_0.nltx", texts)
+        found = [struct.unpack_from("<3f", m.streams[0], n * 12) for m in made.meshes for n in range(m.count)]
+        for want in ((1, 2, 0), (1, 4, 0), (0, 2, 0), (0, 4, 0)):
+            self.assertTrue(any(max(abs(a - b) for a, b in zip(spot, want)) < 1e-6 for spot in found), want)
+        folder = self.files() / "data/model/character/d7cc_12000"
+        self.assertEqual(texture.Texture((folder / "d7cc_add1_mage_other_0.nltx").read_bytes()).at(.7, .5), (0, 255, 0))
+        self.assertEqual(texture.Texture((folder / "hero_other_0.nltx").read_bytes()).at(.7, .5), (0, 0, 255))
+
+    def test_bad_pieces(self):
+        bad = [{"hidden": {"tail": ["b0.0"]}}, {"hidden": {"body": "b0.0"}}, {"hidden": {"body": ["../x"]}}, {"hidden": []},
+               {"added": {}}, {"added": [3]}, {"added": [self.item()] * 2}, {"added": [self.item(id=0)]},
+               {"added": [self.item(id=True)]}, {"added": [self.item(pieces=[])]}, {"added": [self.item(joint="Tail")]},
+               {"added": [self.item(joint=[])]}, {"added": [self.item(place=[0, 0])]}, {"added": [self.item(turn="abc")]},
+               {"added": [self.item(id=n) for n in range(1, 10)]}, {"paint": "x"}, {"paint": [1]},
+               {"added": [self.item(**{"from": 77})]}, {"added": [self.item(**{"from": "10"})]},
+               {"added": [self.item(size=[4, 100, 100])]}, {"added": [self.item(place=[0, 1.5, 0])]},
+               {"added": [self.item(turn=[0, 0, 181])]}, {"colors": {"add1": {"#0000ff": "#00ff00"}}}]
+        for changes in bad:
+            with self.subTest(changes), self.assertRaises(g.CreatorError):
+                self.save(look=self.look(**changes))
+        self.assertEqual(self.game.characters(), [])
+
+    def test_painted_textures(self):
+        name, spec = "hero_other_0.nltx", self.spec(look=self.look(colors={"hair": {"#0000ff": "#00ff00"}}))
+        start = self.game.texture(spec, name)
+        self.assertEqual((start["width"], start["height"], start["mips"]), (32, 32, 6))
+        with self.assertRaisesRegex(g.CreatorError, "does not have that texture"):
+            self.game.texture(spec, "../" + name)
+        green = struct.pack("<HHI", 0x07E0, 0x07E0, 0)
+        data = green * (len(base64.b64decode(start["data"])) // 8)
+        spec["look"]["paint"] = [name]
+        with self.assertRaisesRegex(g.CreatorError, "missing"):
+            self.game.save(spec)
+        for wrong in ("AAAA", "not text!", 5, {}):
+            with self.assertRaisesRegex(g.CreatorError, "could not be read"):
+                self.game.save(spec, paints={name: wrong})
+        with self.assertRaisesRegex(g.CreatorError, "does not belong"):
+            self.game.save(self.spec(look=self.look(paint=["other.nltx"])), paints={"other.nltx": "AAAA"})
+        self.game.save(spec, paints={name: base64.b64encode(data).decode()})
+        path = self.files() / "data/model/character/d7cc_12000" / name
+        self.assertEqual(texture.Texture(path.read_bytes()).at(.2, .5), (0, 255, 0))
+        self.assertEqual(base64.b64decode(self.game.paints(12000)[name]["data"]), data)
+        before = path.read_bytes()
+        self.game.save(spec, 12000)  # nothing sent: the painted file stays
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.game.characters()[0]["problems"], [])
+        path.write_bytes(b"broken")
+        self.assertEqual(self.game.paints(12000), {})
+        with self.assertRaisesRegex(g.CreatorError, "missing"):
+            self.game.save(spec, 12000)
+        spec["look"]["paint"] = []
+        self.game.save(spec, 12000)
+        self.assertEqual(texture.Texture(path.read_bytes()).at(.2, .5), (255, 0, 0))
+        with self.assertRaisesRegex(g.CreatorError, "no longer exists"):
+            self.game.paints(5)
 
     def test_moves(self):
         shown = self.game.preview(self.spec())

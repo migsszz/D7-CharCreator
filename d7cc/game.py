@@ -82,7 +82,8 @@ BODY_FIELDS = ("width", "height", "cellSize", "cellType", "hitRadius", "activate
                "normalAttack_Giant", "attack_Giant")
 
 # What characters from older versions may not have yet.
-BLANK = {"look": {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {}}, "portrait": False, "cutin": False,
+BLANK = {"look": {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {},
+                  "hidden": {}, "added": [], "paint": []}, "portrait": False, "cutin": False,
          "voice": "own", "treasure": "own"}
 # What a voice can be tried with: label, kinds of lines
 VOICE_LINES = (("Attack", ("ATTACK1", "ATTACK2", "POW_ATTACK")), ("Skill", ("ATTACK_DECLARE", "FINISH_BLOW")),
@@ -281,9 +282,23 @@ def _learn(rows):
     return list(out.values())
 
 
+# The joints that added pieces can follow. app.js has their names.
+JOINTS = ("Head_M", "Neck_M", "Chest_M", "Spine1_M", "Root_M") + tuple(
+    "%s_%s" % (name, side) for name in ("Scapula", "Shoulder", "Elbow", "Wrist", "Hip", "Knee", "Ankle") for side in "LR")
+BIT = re.compile(r"[bhf]\d{1,3}\.\d{1,7}")
+
+
+def _bits(names):
+    """The names of loose pieces, sorted. Raises ValueError."""
+    if not isinstance(names, list) or len(names) > 2000 or not all(isinstance(n, str) and BIT.fullmatch(n) for n in names):
+        raise ValueError
+    return sorted(set(names))
+
+
 def _look(look):
     """Whether a look needs a model of its own."""
-    return bool(look["body"] != "own" or look["hair"] != "own" or look["face"] != "own" or look["colors"] or look["size"] != 100)
+    return bool(look["body"] != "own" or look["hair"] != "own" or look["face"] != "own" or look["colors"] or look["size"] != 100
+                or look["hidden"] or look["added"] or look["paint"])
 
 
 def _talk_id(ident):
@@ -559,7 +574,8 @@ class Game:
     def _check_look(self, look, problems, number):
         look = look if isinstance(look, dict) else {}
         out = {"body": look.get("body", "own"), "hair": look.get("hair", "own"), "face": look.get("face", "own"),
-               "size": number(look.get("size", 100), "Size", 25, 400), "colors": {}}
+               "size": number(look.get("size", 100), "Size", 25, 400), "colors": {},
+               "hidden": {}, "added": [], "paint": []}
         for part in looks.PARTS:
             value = out[part]
             if value == "own":
@@ -572,12 +588,26 @@ class Game:
             if part == "body" and out[part] != "own" and self._is_monster(self._base(value)) is None:
                 problems.append("That character's model cannot be used as a body.")
                 out[part] = "own"
+        try:
+            for part, names in look.get("hidden", {}).items():
+                if part not in looks.PARTS:
+                    raise ValueError
+                if names:
+                    out["hidden"][part] = _bits(names)
+            out["added"] = self._check_added(look.get("added", []), problems, number)
+            paint = look.get("paint", [])
+            if not isinstance(paint, list) or len(paint) > 40 or not all(isinstance(n, str) for n in paint):
+                raise ValueError
+            out["paint"] = sorted(set(paint))
+        except (AttributeError, TypeError, ValueError):
+            problems.append("The pieces of this look could not be read.")
+        parts = looks.PARTS + tuple("add%d" % item["id"] for item in out["added"])
         colors = look.get("colors", {})
         for part, changes in colors.items() if isinstance(colors, dict) else ():
             try:
                 changes = {looks.hex_color(looks.parse_color(old)): looks.hex_color(looks.parse_color(new))
                            for old, new in changes.items()}
-                if part not in looks.PARTS or len(changes) > looks.MAX_GROUPS:
+                if part not in parts or len(changes) > looks.MAX_GROUPS:
                     raise ValueError
             except (AttributeError, ValueError):
                 problems.append("One of the colors could not be read.")
@@ -585,6 +615,34 @@ class Game:
             changes = {old: new for old, new in changes.items() if old != new}
             if changes:
                 out["colors"][part] = changes
+        return out
+
+    def _check_added(self, added, problems, number):
+        """Pieces from other characters: {id, from, pieces, place and turn and size around their middle, joint}.
+
+        place is in hundredths of the game's unit, turn in degrees and size in percent, all as x, y, z.
+        """
+        if not isinstance(added, list) or len(added) > looks.MAX_ADDED:
+            raise ValueError
+        out = []
+        for item in added:
+            made = {"id": item["id"] if type(item.get("id")) is int else 0, "from": item.get("from"),
+                    "pieces": _bits(item.get("pieces")), "joint": item.get("joint", "")}
+            if not 0 < made["id"] < 1000 or any(made["id"] == other["id"] for other in out) or not made["pieces"] \
+                    or made["joint"] not in ("",) + JOINTS:
+                raise ValueError
+            for key, title, blank, low, high in (("place", "Position", 0, -1000, 1000), ("turn", "Turn", 0, -180, 180),
+                                                 ("size", "Size", 100, 5, 1000)):
+                values = item.get(key, [blank] * 3)
+                if not isinstance(values, list) or len(values) != 3:
+                    raise ValueError
+                made[key] = [number(v, "%s of an added piece" % title, low, high) for v in values]
+            try:
+                self._base(made["from"] if type(made["from"]) is int else None)
+            except CreatorError:
+                problems.append("A character that pieces were taken from is not in the game's tables.")
+                continue
+            out.append(made)
         return out
 
     # ---- looks
@@ -600,7 +658,7 @@ class Game:
                 except AssetError as error:
                     raise CreatorError("The model of %s cannot be used: %s." % (
                         tables.clean(row["name"]["en"]) or character, str(error).rstrip("."))) from None
-                while len(self.sources) > 6:
+                while len(self.sources) > 12:
                     self.sources.popitem(last=False)
             self.sources.move_to_end(key)
             return self.sources[key]
@@ -608,11 +666,14 @@ class Game:
     def look(self, base, color, look):
         """Combine a model. Raises CreatorError if that cannot be done."""
         hair, face = look["hair"], look["face"]
-        body = self._source(self._body(base, look)["ID"], color)
-        other = lambda who: self._source(who, self._base(who)["colorID"])
+        own = self._body(base, look)["ID"]
+        body = self._source(own, color)
+        other = lambda who: body if who == own else self._source(who, self._base(who)["colorID"])
         try:
             return looks.Look(body, body if hair == "own" else other(hair),
-                              body if face == "own" else other(face))
+                              body if face == "own" else other(face),
+                              {looks.PARTS.index(part): set(names) for part, names in look["hidden"].items()},
+                              [(item, other(item["from"])) for item in look["added"]])
         except AssetError as error:
             raise CreatorError(str(error)) from None
 
@@ -915,7 +976,71 @@ class Game:
         base, look, color, colors = self._shown(spec)
         moves, note = self._moves(self._body(base, look))
         moves = [{key: m[key] for key in ("id", "name", "used")} for m in moves]
+        # The page moves added pieces itself, so that it can do so at once.
+        look["added"] = [{**item, "place": [0] * 3, "turn": [0] * 3, "size": [100] * 3} for item in look["added"]]
         return {**self.look(base, color, look).preview(), "colors": colors, "moves": moves, "movesNote": note}
+
+    def _numbered(self, shape, look):
+        """The colors of a look as {part number: {group number: new color}}."""
+        colors = {}
+        for index, part in shape.names.items():
+            names = [looks.hex_color(c) for c in shape.sources[index].groups[index]]
+            for old, new in look["colors"].get(part, {}).items():
+                if old not in names:
+                    raise CreatorError("The %s no longer has the color %s. Open Look and save again."
+                                       % (part if index < len(looks.PARTS) else "added piece", old))
+                colors.setdefault(index, {})[names.index(old)] = looks.parse_color(new)
+        return colors
+
+    def texture(self, spec, name):
+        """A texture of the model with its new colors, to be painted on."""
+        base, look, color, _ = self._shown(spec)
+        shape = self.look(base, color, look)
+        if name not in shape.textures:
+            raise CreatorError("This model does not have that texture.")
+        made, data = shape.recolored(name, self._numbered(shape, look))
+        return self._painting(made, data)
+
+    @staticmethod
+    def _painting(made, data):
+        return {"width": made.width, "height": made.height, "mips": made.mips, "data": base64.b64encode(data).decode("ascii")}
+
+    def _paint_file(self, ident, name):
+        return "data/model/character/d7cc_%d/%s" % (ident, name)
+
+    def paints(self, ident):
+        """The painted textures of a saved character."""
+        entry, out = self.manifest().get(ident), {}
+        if not entry:
+            raise CreatorError("That character no longer exists.")
+        for name in entry["spec"]["look"]["paint"]:
+            if "files/" + self._paint_file(ident, name) not in entry["files"]:
+                continue
+            try:
+                made = texture.Texture((self.mod / "files" / self._paint_file(ident, name)).read_bytes())
+            except (OSError, AssetError):
+                continue  # the page says so
+            out[name] = self._painting(made, made.data)
+        return out
+
+    def _painted(self, name, made, ident, given):
+        """The file of a painted texture. None: it stays as it is."""
+        if given is None:
+            path = self.mod / "files" / self._paint_file(ident, name)
+            try:
+                old = texture.Texture(path.read_bytes())
+            except (OSError, AssetError):
+                raise CreatorError("The painted texture %s is missing. Load it again." % name) from None
+            if (old.width, old.height, old.mips) != (made.width, made.height, made.mips):
+                raise CreatorError("The painted texture %s no longer fits the model. Load it again." % name)
+            return None
+        try:
+            data = base64.b64decode(given, validate=True)
+        except (TypeError, ValueError):
+            data = b""
+        if len(data) != len(made.data):
+            raise CreatorError("The painted texture %s could not be read. Load it again." % name)
+        return texture.write_bc1(made, data)
 
     def _shown(self, spec):
         """(base, look, color, number of colors) of a spec that may not be finished yet."""
@@ -932,24 +1057,22 @@ class Game:
         color = number(spec.get("color"), "", 0, colors - 1)
         return base, look, color, colors
 
-    def _build_look(self, spec, ident):
+    def _build_look(self, spec, ident, paints=None):
         """(rows, files) of a character with a model of its own."""
         look, number = spec["look"], _model_id(ident)
         base = self._body(spec["base"], look)
         shape = self.look(spec["base"], spec["color"], look)
-        colors = {}
-        for index, part in enumerate(looks.PARTS):
-            source = shape.sources[index]
-            names = [looks.hex_color(c) for c in source.groups[index]]
-            for old, new in look["colors"].get(part, {}).items():
-                if old not in names:
-                    raise CreatorError("The %s no longer has the color %s. Open Look and save again." % (part, old))
-                colors.setdefault(index, {})[names.index(old)] = looks.parse_color(new)
+        colors, paints = self._numbered(shape, look), paints if isinstance(paints, dict) else {}
+        if not all(name in shape.textures for name in look["paint"]):
+            raise CreatorError("A painted texture does not belong to this model any more. Open Look and save again.")
         folder = "data/model/character/d7cc_%d/" % ident
         row = copy.deepcopy(self.tables["model"][base["modelID"]])
         order = [t["fileName"][0].lower() for t in row["textureInfo"]]
         names = sorted(shape.textures, key=lambda n: order.index(n.lower()) if n.lower() in order else len(order))
-        files = {folder + n: texture.write_bc1(*shape.recolored(n, colors)) for n in names}
+        files = {}
+        for n in names:
+            files[folder + n] = self._painted(n, shape.recolored(n, {})[0], ident, paints.get(n)) if n in look["paint"] \
+                else texture.write_bc1(*shape.recolored(n, colors))
         if shape.changed:
             row["modelFileName"] = folder + "RIG_d7cc_%d.nmbm" % ident
             files[row["modelFileName"]] = b"\1\0\0\0\xff\xff\xff\xff\x0c\0\0\0" + pack(shape.write(), 9)
@@ -1173,7 +1296,7 @@ class Game:
             return ini_set(text, "PaletteMenu", ident, str(count), spec["name"])
         return ini_remove(text, "PaletteMenu", ident)
 
-    def save(self, spec, ident=None, images=None):
+    def save(self, spec, ident=None, images=None, paints=None):
         """Create (ident None) or update a character. Returns its entry."""
         with self.lock:
             entries = self.manifest()
@@ -1193,7 +1316,7 @@ class Game:
                 files[TALK_SCRIPT] = TALK_LUA
             rows.update(self._texture_rows(spec, ident, wish))
             if _look(spec["look"]):
-                more, extra = self._build_look(spec, ident)
+                more, extra = self._build_look(spec, ident, paints)
                 rows.update(more)
                 files.update(extra)
             data = {"databases/" + name: json_bytes(row) for name, row in rows.items()}

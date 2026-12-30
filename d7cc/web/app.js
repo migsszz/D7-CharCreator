@@ -2,7 +2,7 @@
 const token = document.querySelector("meta[name=d7cc-token]").content;
 const view = document.getElementById("view");
 const messageBox = document.getElementById("message");
-let data = null, state = null, dirty = false, messageTimer, viewer = null;
+let data = null, state = null, dirty = false, messageTimer, viewer = null, donor = null;  // donor: the view that pieces are taken from
 let soundVolume = .6, voiceLanguage = "jp", enemyId = null, manyEnemies = true, damageShown = true, damageAmount = 12345, mapLight = true;  // kept while the page is open
 
 function el(tag, props = {}, ...children) {
@@ -50,6 +50,7 @@ window.addEventListener("beforeunload", event => { if (dirty) event.preventDefau
 
 function show(...nodes) {
   if (viewer) { viewer.close(); viewer = null; }
+  if (donor) { donor.close(); donor = null; }
   view.replaceChildren(...nodes.filter(Boolean));
   window.scrollTo(0, 0);
 }
@@ -144,8 +145,13 @@ async function edit(c) {
 
 const HEADINGS = { skin: "Skin", hair: "Hair and headgear", face: "Face", body: "Outfit and body" };
 
-// The model preview with parts, colors and size.
-function lookSection(spec, colors, touch) {
+const JOINT_NAMES = [["", "like on the original"], ["Head_M", "head"], ["Neck_M", "neck"], ["Chest_M", "chest"], ["Spine1_M", "belly"], ["Root_M", "hips"],
+  ...[["Scapula", "collarbone"], ["Shoulder", "upper arm"], ["Elbow", "forearm"], ["Wrist", "hand"], ["Hip", "thigh"], ["Knee", "shin"], ["Ankle", "foot"]]
+    .flatMap(([joint, name]) => [[`${joint}_L`, `left ${name}`], [`${joint}_R`, `right ${name}`]])];
+const PART_OF = { b: "body", h: "hair", f: "face" };  // the first letter of a piece's name
+
+// The model preview with parts, pieces, colors, textures and size.
+function lookSection(id, spec, colors, touch) {
   const look = spec.look;
   const canvas = el("canvas", { className: "stage", tabIndex: 0, "aria-label": "3D preview. Arrow keys turn it, plus and minus zoom." });
   const note = el("p", { className: "stage-note" }, "Loading the model...");
@@ -158,15 +164,31 @@ function lookSection(spec, colors, touch) {
     frame = requestAnimationFrame(() => { if (viewer && model) viewer.setColors(look.colors); });
   };
   const bodyId = () => look.body === "own" ? spec.base : look.body;
-  const owner = part => part === "body" || look[part] === "own" ? bodyId() : look[part];
+  const itemOf = part => look.added.find(item => `add${item.id}` === part);
+  const owner = part => itemOf(part) ? itemOf(part).from : part === "body" || look[part] === "own" ? bodyId() : look[part];
+  const shown = () => ({ base: spec.base, color: spec.color, look });
+  // Painted textures by where they come from, so they stay when other parts change.
+  const paints = new Map(), originOf = t => `${owner(t.part)}/${t.file}/${itemOf(t.part) ? t.part : ""}`;
+  let unread = Boolean(id && look.paint.length);
+  const usePaints = () => {
+    const now = new Map(model.textures.filter(t => paints.has(originOf(t))).map(t => [t.name, paints.get(originOf(t))]));
+    look.paint = [...now.keys()].sort();
+    viewer.setPaints(now);
+  };
   const load = async (keepView, quiet) => {
     const turn = ++asked;
     note.hidden = false;
     note.textContent = "Loading the model...";
     try {
-      const fresh = await api("/api/preview", { spec: { base: spec.base, color: spec.color, look } });
+      const [fresh, saved] = await Promise.all([api("/api/preview", { spec: shown() }), unread ? api(`/api/paints?id=${id}`) : {}]);
       if (turn !== asked || !canvas.isConnected) return true;
       if (!viewer) viewer = new Viewer(canvas);
+      if (unread) {
+        const lost = look.paint.filter(name => !saved[name]);
+        if (lost.length) say(`These painted textures are gone, so the originals are shown. Load your pictures again: ${lost.join(", ")}`, true);
+      }
+      unread = false;
+      for (const t of fresh.textures) if (saved[t.name]) paints.set(originOf(t), { ...saved[t.name], data: fromBase64(saved[t.name].data) });
       const known = part => fresh.swatches.filter(s => s.part === part).map(s => s.color);
       for (const part of Object.keys(look.colors)) {
         // Colors of a part that is gone would stop the character from saving.
@@ -175,10 +197,13 @@ function lookSection(spec, colors, touch) {
       }
       model = fresh;
       viewer.setModel(model, keepView);
+      usePaints();
+      viewer.adjust(look.added);
+      viewer.onpick = picking ? pickPiece : null;
       drawMoves();
       drawColors(model.colors);
       note.hidden = true;
-      drawSwatches(); drawParts(); paint();
+      drawSwatches(); drawParts(); drawPieces(); drawTextures(); paint();
       return true;
     } catch (error) {
       if (turn !== asked) return true;
@@ -420,17 +445,18 @@ function lookSection(spec, colors, touch) {
     }
     touch(); paint();
   };
+  const heading = part => HEADINGS[part] || `Added from ${nameOf(owner(part))}`;
   const drawSwatches = () => {
     if (!model) return swatches.replaceChildren();
-    const groups = [["skin", model.swatches.filter(s => s.skin)]].concat(["hair", "face", "body"].map(p => [p, model.swatches.filter(s => s.part === p && !s.skin)]));
+    const groups = [["skin", model.swatches.filter(s => s.skin)]].concat(["hair", "face", "body", ...look.added.map(item => `add${item.id}`)].map(p => [p, model.swatches.filter(s => s.part === p && !s.skin)]));
     swatches.replaceChildren(...groups.filter(([, items]) => items.length).map(([key, items]) =>
-      el("div", { className: "group" }, el("h4", {}, HEADINGS[key]), el("div", { className: "swatches" },
+      el("div", { className: "group" }, el("h4", {}, heading(key)), el("div", { className: "swatches" },
         ...(key === "skin" ? [items] : items.map(i => [i])).map((some, n) => {
           const first = some.find(s => s.part === "face") || some[0];
           const now = (look.colors[first.part] || {})[first.color];
-          const reset = el("button", { type: "button", className: "undo", hidden: !now, "aria-label": `Undo ${HEADINGS[key]} color ${n + 1}`, title: "Undo", onclick: () => { change(some, null); drawSwatches(); } }, "×");
+          const reset = el("button", { type: "button", className: "undo", hidden: !now, "aria-label": `Undo ${heading(key)} color ${n + 1}`, title: "Undo", onclick: () => { change(some, null); drawSwatches(); } }, "×");
           return el("span", { className: "swatch" },
-            el("input", { type: "color", value: now || first.color, "aria-label": `${HEADINGS[key]} color ${n + 1}`,
+            el("input", { type: "color", value: now || first.color, "aria-label": `${heading(key)} color ${n + 1}`,
               oninput: e => { change(some, e.target.value); reset.hidden = e.target.value === first.color; } }), reset);
         })))),
       Object.keys(look.colors).length ? el("button", { type: "button", className: "quiet", style: "margin-top:12px", onclick: () => { look.colors = {}; touch(); paint(); drawSwatches(); } }, "Undo all colors") : "");
@@ -447,7 +473,7 @@ function lookSection(spec, colors, touch) {
   const setPart = async (part, value) => {
     const before = structuredClone(look);
     look[part] = value === bodyId() ? "own" : value;
-    delete look.colors[part];
+    delete look.colors[part]; delete look.hidden[part];
     if (await load(true)) { matchSkin(); touch(); } else { Object.assign(look, before); drawParts(); }
   };
   // A new body under the head the character has now.
@@ -458,7 +484,9 @@ function lookSection(spec, colors, touch) {
       look.hair = hair === id ? "own" : hair;
       look.face = face === id ? "own" : face;
       look.colors = structuredClone(before.colors);
-      delete look.colors.body;
+      look.hidden = structuredClone(before.hidden);
+      delete look.colors.body; delete look.hidden.body;
+      for (const part of ["hair", "face"]) if (owner(part) !== head[part]) delete look.hidden[part];
       if (look.hair !== before.hair && look.hair === "own") delete look.colors.hair;
       if (look.face !== before.face && look.face === "own") delete look.colors.face;
       spec.color = data.bases.find(b => b.id === id).color;
@@ -507,6 +535,254 @@ function lookSection(spec, colors, touch) {
     partRows.forEach(row => row.draw());
   };
 
+  // ---- loose pieces
+  let picking = false;
+  const chosen = new Set(), taken = new Set();  // "part name" of pieces on the character, and names of the donor's
+  const pieces = el("div", {}), addedList = el("div", {}), textureList = el("div", {});
+  const plural = n => `${n} piece${n === 1 ? "" : "s"}`;
+  const mark = () => {
+    viewer.choose(new Set(model.bits.flatMap((b, n) => chosen.has(`${b.part} ${b.name}`) ? [n] : [])));
+    drawTools();
+  };
+  const pickPiece = n => {
+    if (n < 0) return;
+    const { part, name } = model.bits[n], key = `${part} ${name}`;
+    if (!chosen.delete(key)) chosen.add(key);
+    mark();
+  };
+  // Changes the look and loads the model, or puts everything back.
+  const change3d = async work => {
+    const before = structuredClone(look);
+    if (work() === false) { Object.assign(look, before); return false; }
+    chosen.clear();
+    if (!await load(true)) { Object.assign(look, before); drawPieces(); drawSwatches(); return false; }
+    touch();
+    return true;
+  };
+  const hide = (part, names) => { look.hidden[part] = [...new Set([...look.hidden[part] || [], ...names])]; };
+  const byPart = () => {
+    const out = new Map();
+    for (const key of chosen) { const [part, name] = key.split(" "); out.set(part, [...out.get(part) || [], name]); }
+    return out;
+  };
+  const newItem = (from, names) => {
+    const free = [1, 2, 3, 4, 5, 6, 7, 8].find(n => !look.added.some(item => item.id === n));
+    if (!free) { say("A character can have 8 groups of added pieces. Remove one first.", true); return null; }
+    const item = { id: free, from, pieces: names, joint: "", place: [0, 0, 0], turn: [0, 0, 0], size: [100, 100, 100] };
+    for (const key of paints.keys()) if (key.endsWith(`/add${free}`)) paints.delete(key);  // of an older group with this number
+    delete look.colors[`add${free}`];
+    look.added.push(item);
+    return item;
+  };
+  let open = null;  // the group whose sliders are shown
+  const hideChosen = () => change3d(() => {
+    for (const [part, names] of byPart()) {
+      const item = itemOf(part);
+      if (!item) hide(part, names);
+      else if (!(item.pieces = item.pieces.filter(n => !names.includes(n))).length) dropItem(item, false);
+    }
+  });
+  const dropItem = (item, back = true) => {
+    look.added = look.added.filter(i => i !== item);
+    delete look.colors[`add${item.id}`];
+    // Pieces that were moved on the character go back to their place.
+    if (back) for (const name of item.pieces) {
+      if (look.added.some(i => i.from === item.from && i.pieces.includes(name))) continue;  // a copy still has it
+      const part = PART_OF[name[0]], left = (look.hidden[part] || []).filter(n => n !== name);
+      if (owner(part) !== item.from) continue;
+      if (left.length) look.hidden[part] = left; else delete look.hidden[part];
+    }
+  };
+  // Takes pieces of the character off and puts them back as a group that can be moved.
+  const loosen = async () => {
+    const groups = [...byPart()], made = [], old = model;
+    const done = await change3d(() => {
+      for (const [part, names] of groups) {
+        if (itemOf(part)) { open = itemOf(part).id; continue; }
+        const item = newItem(owner(part), names);
+        if (!item) return false;
+        hide(part, names);
+        made.push([part, item]);
+        open = item.id;
+      }
+    });
+    if (!done) return drawPieces();
+    // They keep their colors and paint.
+    for (const [part, item] of made) {
+      const own = `add${item.id}`, before = old.swatches.filter(s => s.part === part), far = (a, b) => parseHex(a).reduce((sum, v, k) => sum + (v - parseHex(b)[k]) ** 2, 0);
+      for (const s of model.swatches.filter(s => s.part === own)) {
+        const same = before.reduce((best, b) => !best || far(b.color, s.color) < far(best.color, s.color) ? b : best, null);
+        const now = same && (look.colors[part] || {})[same.color];
+        if (now) change([s], now);
+      }
+      for (const t of model.textures.filter(t => t.part === own)) {
+        const paint = paints.get(`${item.from}/${t.file}/`);
+        if (paint) paints.set(originOf(t), paint);
+      }
+    }
+    usePaints(); drawTextures(); drawSwatches(); paint();
+  };
+  const tools = el("div", {});
+  const drawTools = () => {
+    const amount = chosen.size, hidden = Object.entries(look.hidden).flatMap(([part, names]) => names.map(name => [part, name]))
+      .filter(([part, name]) => !look.added.some(item => item.from === owner(part) && item.pieces.includes(name)));
+    const button = (title, work, off) => el("button", { type: "button", className: "quiet", disabled: Boolean(off), onclick: act(work) }, title);
+    tools.replaceChildren(
+      el("label", { className: "choice" }, el("input", { type: "checkbox", checked: picking, onchange: e => {
+        picking = e.target.checked;
+        if (!picking) chosen.clear();
+        if (model) { viewer.onpick = picking ? pickPiece : null; mark(); }
+      } }), " Click the character to choose its pieces"),
+      ...(picking ? [el("div", { className: "row tools" }, el("span", { className: "soft" }, amount ? `${plural(amount)} chosen` : "Nothing chosen"),
+        button("Hide", hideChosen, !amount), button("Move or resize", loosen, !amount), button("Choose none", async () => { chosen.clear(); mark(); }, !amount))] : []),
+      ...(hidden.length ? [el("div", { className: "row tools" }, el("span", { className: "soft" }, `${plural(hidden.length)} hidden`),
+        button("Show all again", () => change3d(() => {
+          for (const [part, name] of hidden) {
+            look.hidden[part] = look.hidden[part].filter(n => n !== name);
+            if (!look.hidden[part].length) delete look.hidden[part];
+          }
+        })))] : []));
+  };
+  let moving = 0;
+  const moved = () => { touch(); cancelAnimationFrame(moving); moving = requestAnimationFrame(() => { if (viewer && model) viewer.adjust(look.added); }); };
+  const sliders = (item, key, title, names, low, high, unit) => {
+    const rows = names.map((name, k) => {
+      const limits = { place: [-1000, 1000], turn: [-180, 180], size: [5, 1000] }[key];
+      const set = value => { item[key][k] = Math.max(limits[0], Math.min(limits[1], Math.round(value) || 0)); moved(); };
+      const slide = el("input", { type: "range", min: low, max: high, step: 1, value: item[key][k], "aria-label": `${title}: ${name}`,
+        oninput: () => { set(Number(slide.value)); exact.value = item[key][k]; } });
+      const exact = el("input", { type: "number", min: limits[0], max: limits[1], step: 1, value: item[key][k], "aria-label": `${title}: ${name}, exact`,
+        oninput: () => { if (exact.value !== "") { set(Number(exact.value)); slide.value = item[key][k]; } }, onchange: () => { exact.value = item[key][k]; } });
+      return { node: el("div", { className: "slider" }, el("span", { className: "soft" }, name), slide, exact), show: () => { slide.value = exact.value = item[key][k]; } };
+    });
+    if (key === "size") {
+      const all = el("input", { type: "range", min: low, max: high, step: 1, value: Math.round((item.size[0] + item.size[1] + item.size[2]) / 3), "aria-label": "Size: all" });
+      let from = null;
+      all.addEventListener("pointerdown", () => { from = null; });
+      all.oninput = () => {
+        // All three keep their proportions.
+        from = from || { size: item.size.slice(), all: Number(all.defaultValue) || 100 };
+        const by = Number(all.value) / from.all;
+        item.size = from.size.map(v => Math.max(5, Math.min(1000, Math.round(v * by))));
+        rows.forEach(row => row.show()); moved();
+      };
+      all.onchange = () => { all.defaultValue = all.value; from = null; };
+      all.defaultValue = all.value;
+      rows.unshift({ node: el("div", { className: "slider" }, el("span", { className: "soft" }, "All"), all, el("span", {})), show: () => {} });
+    }
+    return el("div", { className: "sliders" }, el("strong", {}, `${title} (${unit})`), ...rows.map(row => row.node));
+  };
+  const itemBox = item => {
+    const joint = el("select", { onchange: () => change3d(() => { item.joint = joint.value; }) },
+      ...JOINT_NAMES.map(([value, name]) => el("option", { value, selected: value === item.joint }, name)));
+    const box = el("details", { open: open === item.id, ontoggle: () => { if (box.open) open = item.id; else if (open === item.id) open = null; } },
+      el("summary", {}, `${plural(item.pieces.length)} from ${nameOf(item.from)}`),
+      sliders(item, "place", "Move", ["Left, right", "Up, down", "Back, front"], -100, 100, "hundredths, a character is about 140 tall"),
+      sliders(item, "turn", "Turn", ["Nod", "Spin", "Tilt"], -180, 180, "degrees"),
+      sliders(item, "size", "Size", ["Width", "Height", "Depth"], 5, 400, "%"),
+      el("label", { className: "field" }, "Moves with", joint),
+      el("div", { className: "row tools" },
+        el("button", { type: "button", className: "quiet", onclick: () => { Object.assign(item, { place: [0, 0, 0], turn: [0, 0, 0], size: [100, 100, 100] }); moved(); drawPieces(); } }, "Put back"),
+        el("button", { type: "button", className: "quiet", onclick: act(() => change3d(() => {
+          const copy = newItem(item.from, item.pieces.slice());
+          if (!copy) return false;
+          Object.assign(copy, { place: item.place.slice(), turn: item.turn.slice(), size: item.size.slice(), joint: item.joint });
+          if (look.colors[`add${item.id}`]) look.colors[`add${copy.id}`] = { ...look.colors[`add${item.id}`] };
+          for (const t of model.textures.filter(t => t.part === `add${item.id}` && paints.has(originOf(t))))
+            paints.set(`${item.from}/${t.file}/add${copy.id}`, paints.get(originOf(t)));
+          open = copy.id;
+        })) }, "Copy"),
+        el("button", { type: "button", className: "quiet", onclick: act(() => change3d(() => dropItem(item))) }, "Remove")));
+    return el("div", { className: "part" }, box);
+  };
+  const drawPieces = () => {
+    addedList.replaceChildren(...look.added.map(itemBox));
+    if (model) mark(); else drawTools();
+  };
+
+  // ---- pieces of someone else
+  const donorCanvas = el("canvas", { className: "stage", tabIndex: 0, "aria-label": "The character to take pieces from. Click its pieces." });
+  const donorBox = el("div", { className: "stage-box donor", hidden: true }, donorCanvas);
+  const donorNote = el("p", { className: "soft" });
+  let donorId = null, donorModel = null, donorTurn = 0;
+  const donorMark = () => {
+    donor.choose(new Set(donorModel.bits.flatMap((b, n) => taken.has(b.name) ? [n] : [])));
+    donorNote.textContent = taken.size ? `${plural(taken.size)} of ${nameOf(donorId)} chosen` : `Click the pieces of ${nameOf(donorId)} that you want.`;
+    addButton.disabled = !taken.size;
+  };
+  const showDonor = async b => {
+    const turn = ++donorTurn;
+    donorNote.textContent = `Loading ${b.name}...`;
+    let fresh;
+    try { fresh = await api("/api/preview", { spec: { base: b.id, color: b.color, look: {} } }); }
+    catch (error) { if (turn === donorTurn) donorNote.textContent = error.message; return; }
+    if (turn !== donorTurn || !donorCanvas.isConnected) return;
+    donorBox.hidden = addButton.hidden = false;
+    if (!donor) donor = new Viewer(donorCanvas);
+    donorId = b.id; donorModel = fresh; taken.clear();
+    donor.setModel(fresh, false);
+    donor.setColors({});
+    donor.onpick = n => {
+      if (n < 0) return;
+      const { name } = donorModel.bits[n];
+      if (!taken.delete(name)) taken.add(name);
+      donorMark();
+    };
+    donorMark(); donorPicker.refresh();
+  };
+  const addButton = el("button", { type: "button", hidden: true, disabled: true, onclick: act(async () => {
+    const names = [...taken], from = donorId;
+    const done = await change3d(() => { const item = newItem(from, names); if (!item) return false; open = item.id; });
+    if (!done) return;
+    taken.clear(); donorMark(); matchSkin();
+  }) }, "Add these pieces");
+  const donorPicker = picker(() => data.bases.filter(b => b.tier === 0 && b.monster !== null), "Search by name, title or ID",
+    b => [el("strong", {}, b.name), " ", el("span", { className: "soft" }, `${b.title} · ID ${b.id}`)], b => showDonor(b), null, b => b.id === donorId);
+  pieces.replaceChildren(tools, addedList, el("details", {}, el("summary", {}, "Add pieces from someone else"), donorPicker.node, donorNote, donorBox, addButton));
+
+  // ---- textures
+  const fileName = t => t.name.replace(/\.nltx$/i, "");
+  const textureOf = async t => {
+    const own = paints.get(originOf(t));
+    if (own) return own;
+    const made = await api("/api/texture", { spec: shown(), name: t.name });
+    return { ...made, data: fromBase64(made.data) };
+  };
+  const loadPaint = async (t, chosenFile) => {
+    let image;
+    try { image = await createImageBitmap(chosenFile, { colorSpaceConversion: "none", premultiplyAlpha: "none" }); }
+    catch { throw new Error("That file is not a picture this browser can open."); }
+    const texture = await textureOf(t), { width, height } = texture, canvas = canvasOf(width, height), pen = canvas.getContext("2d", { willReadFrequently: true });
+    pen.imageSmoothingQuality = "high";
+    pen.drawImage(image, 0, 0, width, height);
+    const [made, changed] = paintTexture(texture, pen.getImageData(0, 0, width, height).data);
+    if (!changed) return say("This picture is the same as the texture, so nothing changed.");
+    if (!model.textures.includes(t)) return;  // another model by now
+    paints.set(originOf(t), made);
+    usePaints(); paint(); drawTextures(); touch();
+    if (image.width !== width || image.height !== height)
+      say(`The picture was ${image.width} × ${image.height} and has been resized to ${width} × ${height}, so fine lines may look softer.`);
+  };
+  const drawTextures = () => {
+    textureList.replaceChildren(...model.textures.map((t, n) => {
+      const file = el("input", { type: "file", accept: "image/png,image/webp,image/jpeg", hidden: true, "aria-label": `Painted picture for ${fileName(t)}`, onchange: act(async () => {
+        const [picked] = file.files;
+        file.value = "";
+        if (picked) await loadPaint(t, picked);
+      }) });
+      const button = (title, work) => el("button", { type: "button", className: "quiet", onclick: act(work) }, title);
+      const painted = paints.has(originOf(t));
+      return el("div", { className: "part" }, el("div", {}, el("strong", {}, { body: "Body", hair: "Hair", face: "Face" }[t.part] || heading(t.part)), " ",
+          el("span", { className: "soft file" }, `${t.file.replace(/\.nltx$/i, "")} · ${t.fullWidth} × ${t.fullHeight}`)),
+        painted ? el("div", { className: "soft" }, "Painted. The color swatches no longer change this texture.") : null,
+        el("div", { className: "row tools" },
+          button("Save as picture", async () => { const made = await textureOf(t); await saveCanvas(canvasOf(made.width, made.height, readLevel(made.data, 0, made.width, made.height)), `${fileName(t)}.png`); }),
+          el("button", { type: "button", className: "quiet", onclick: () => file.click() }, "Load painted picture"), file,
+          button("Save layout", () => saveCanvas(drawLayout(model, n, t.fullWidth, t.fullHeight), `${fileName(t)}_layout.png`)),
+          painted ? button("Undo paint", async () => { paints.delete(originOf(t)); usePaints(); paint(); drawTextures(); touch(); }) : null));
+    }));
+  };
+
   const color = el("select", { onchange: e => { spec.color = Number(e.target.value); touch(); load(true); } });
   const drawColors = count => color.replaceChildren(...Array.from({ length: count }, (_, i) =>
     el("option", { value: i, selected: i === spec.color }, `Color ${i + 1}`)));
@@ -522,8 +798,14 @@ function lookSection(spec, colors, touch) {
       el("div", { className: "two" }, el("label", { className: "field" }, "Color set from the game", color), el("label", { className: "field" }, "Size (%)", size)),
       swatches,
       el("div", { className: "group" }, el("h4", {}, "Parts (experimental)"),
-        el("p", { className: "soft" }, "A new body brings its own moves and size, and keeps your head, stats, skills and voice. Swapped hair moves stiffly with the head. Play a few moves to check the fit."), parts))));
-  return { node, load, drawSkills, sounds, drawVoice: () => { if (viewer && model) audio.again(); } };
+        el("p", { className: "soft" }, "A new body brings its own moves and size, and keeps your head, stats, skills and voice. Swapped hair moves stiffly with the head. Play a few moves to check the fit."), parts),
+      el("div", { className: "group" }, el("h4", {}, "Pieces (experimental)"),
+        el("p", { className: "soft" }, "Models are made of loose pieces, like shoulder guards, collars or belts. Hide the ones you do not want, move or resize them, or add some from any other character."), pieces),
+      el("div", { className: "group" }, el("h4", {}, "Your own textures (experimental)"),
+        el("p", { className: "soft" }, "Save a texture as a picture, paint on it in any image editor and load it again. Choose your colors first. See-through places keep the original. The layout shows which place belongs to which part of the model."), textureList))));
+  return { node, load, drawSkills, sounds,
+    paints: () => !model ? {} : Object.fromEntries(model.textures.filter(t => look.paint.includes(t.name)).map(t => [t.name, toBase64(paints.get(originOf(t)).data)])),
+    drawVoice: () => { if (viewer && model) audio.again(); } };
 }
 
 const voiceText = v => searchable(v, v.name, v.title, String(v.base), ...v.users);
@@ -645,7 +927,7 @@ function editor(id, spec, colors, baseName) {
     type: "text", value: holder[key], maxLength: max, oninput: e => { holder[key] = e.target.value; touch(); } }));
 
   const title = el("h2", { className: "grow" }, id ? `Edit ${spec.name}` : "New character");
-  const look = lookSection(spec, colors, touch);
+  const look = lookSection(id, spec, colors, touch);
   const portrait = pictureBox(id, spec, "portrait", "Portrait", "Shown in dialogue, battle and lists. 338 × 338 pixels, a clear background looks best.", [338, 338], touch);
   const cutin = pictureBox(id, spec, "cutin", "Cut-in", "The tall picture shown for special moves. 336 × 1080 pixels.", [336, 1080], touch);
 
@@ -727,7 +1009,7 @@ function editor(id, spec, colors, baseName) {
     el("div", { className: "bar" }, el("div", { className: "row" }, el("span", { className: "soft grow" }, "Close the game before saving."),
       el("button", { className: "quiet", onclick: cancel }, "Cancel"),
       el("button", { onclick: act(async () => {
-        const saved = await api("/api/save", { id, spec, images: { ...portrait.images(), ...cutin.images() } });
+        const saved = await api("/api/save", { id, spec, images: { ...portrait.images(), ...cutin.images() }, paints: look.paints() });
         await home();
         say(`${saved.spec.name} was saved. Start the game and look for "Recruit ${saved.spec.name}" in the Dark Assembly.`);
       }) }, id ? "Save changes" : "Create character"))));

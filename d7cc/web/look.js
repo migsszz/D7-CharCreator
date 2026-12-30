@@ -46,8 +46,6 @@ const from565 = c => {
 };
 const to565 = ([r, g, b]) => Math.floor((r * 31 + 127) / 255) << 11 | Math.floor((g * 63 + 127) / 255) << 5 | Math.floor((b * 31 + 127) / 255);
 
-const PART_NAMES = ["body", "hair", "face"];
-
 // Decode a texture to RGBA. swaps: per part number, a function RGB565 -> RGB565 or null.
 function decodeTexture(texture, swaps) {
   const { width, height, bytes, labels } = texture;
@@ -95,12 +93,13 @@ void main() {
 const PIXEL_SHADER = `#version 300 es
 precision mediump float;
 in vec2 place; in vec3 facing;
-uniform sampler2D paint; uniform vec3 light; uniform float line;
+uniform sampler2D paint; uniform vec3 light; uniform float line; uniform bool chosen;
 out vec4 color;
 void main() {
   vec3 base = texture(paint, place).rgb;
   float lit = smoothstep(-0.12, -0.04, dot(normalize(facing), light));
   color = vec4(line > 0.5 ? base * 0.25 : base * mix(vec3(0.80, 0.76, 0.84), vec3(1.0), lit), 1.0);
+  if (chosen) color.rgb = mix(color.rgb, vec3(1.0, 0.35, 0.1), 0.6);
 }`;
 
 // Effects and props of skill scenes
@@ -160,6 +159,14 @@ const multiply = (a, b) => Array.from({ length: 16 }, (_, i) => {
 });
 
 const floats = text => new Float32Array(fromBase64(text).buffer);
+
+// 16 bit floats
+function halves(bytes) {
+  return Float32Array.from(new Uint16Array(bytes.buffer), h => {
+    const size = h >> 10 & 31, rest = h & 1023;
+    return (h >> 15 ? -1 : 1) * (size ? 2 ** (size - 15) * (1 + rest / 1024) : rest / 16777216);
+  });
+}
 
 // a * b for turns written as x, y, z, w
 const turnBy = (a, b) => [
@@ -475,10 +482,11 @@ class Figure {
     this.gl = gl;
     this.at = program.at;
     this.array = gl.createVertexArray();
-    this.buffers = Array.from({ length: 6 }, () => gl.createBuffer());
+    this.buffers = Array.from({ length: 7 }, () => gl.createBuffer());
     this.pose = jointTexture(gl);
     this.textures = [];
     this.matrices = null;
+    this.chosen = 0;
   }
 
   free() {
@@ -496,7 +504,8 @@ class Figure {
     const upload = (n, kind, data) => { gl.bindBuffer(kind, this.buffers[n]); gl.bufferData(kind, data, gl.STATIC_DRAW); };
     const attribute = (n, size, kind) => { gl.enableVertexAttribArray(n); gl.vertexAttribPointer(n, size, kind, false, 0, 0); };
     upload(0, gl.ARRAY_BUFFER, spots); attribute(0, 3, gl.FLOAT);
-    upload(1, gl.ARRAY_BUFFER, fromBase64(model.normals)); attribute(1, 3, gl.FLOAT);
+    this.ways = floats(model.normals);
+    upload(1, gl.ARRAY_BUFFER, this.ways); attribute(1, 3, gl.FLOAT);
     upload(2, gl.ARRAY_BUFFER, fromBase64(model.uvs)); attribute(2, 2, gl.HALF_FLOAT);
     upload(3, gl.ELEMENT_ARRAY_BUFFER, fromBase64(model.indices));
     upload(4, gl.ARRAY_BUFFER, fromBase64(model.weights)); attribute(3, 4, gl.HALF_FLOAT);
@@ -504,6 +513,10 @@ class Figure {
     gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, 0, 0);
     gl.bindVertexArray(null);
     this.spots = spots;
+    this.still = { spots, ways: this.ways };  // before added pieces were moved
+    this.corners = new Uint32Array(fromBase64(model.indices).buffer);
+    this.owners = new Uint16Array(fromBase64(model.owners).buffer);
+    this.chosen = 0; this.weights = null; this.shown = 0;
     this.shapes = model.shapes.map(s => ({ spots: new Uint32Array(fromBase64(s.spots).buffer), moves: floats(s.moves) }));
     this.skeleton = new Skeleton(model.skeleton);
     this.matrices = null;
@@ -512,12 +525,82 @@ class Figure {
     this.textures = model.textures.map(() => gl.createTexture());
     this.model = model;
     model.textures.forEach(t => { t.bytes = fromBase64(t.data); t.labels = fromBase64(t.labels); delete t.data; });
+    this.paints = new Map();
     model.tables = Object.fromEntries(Object.entries(model.groups).map(([part, text]) => [part, fromBase64(text)]));
     this.painted = model.textures.map(() => null);
   }
 
+  // Moves, turns and resizes added pieces around their middle, as looks.py does when saving.
+  adjust(items) {
+    const { gl, model } = this, spots = this.still.spots.slice(), ways = this.still.ways.slice();
+    for (const { id, first, count, middle } of model.added) {
+      const item = items.find(i => i.id === id);
+      if (!item) continue;
+      const size = item.size.map(v => v / 100), m = compose([1, 1, 1], angles(item.turn.map(v => v * Math.PI / 180)), item.place.map((v, k) => middle[k] + v / 100));
+      const turned = (x, y, z, move) => [0, 1, 2].map(k => m[k] * x + m[k + 4] * y + m[k + 8] * z + move * m[k + 12]);
+      for (let v = first * 3; v < (first + count) * 3; v += 3) {
+        spots.set(turned(...[0, 1, 2].map(k => (spots[v + k] - middle[k]) * size[k]), 1), v);
+        const way = turned(...[0, 1, 2].map(k => ways[v + k] / size[k]), 0), long = Math.hypot(...way) || 1;
+        ways.set(way.map(c => c / long), v);
+      }
+    }
+    this.spots = spots; this.ways = ways; this.shaped = "";
+    for (const [n, list] of [[0, spots], [1, ways]]) { gl.bindBuffer(gl.ARRAY_BUFFER, this.buffers[n]); gl.bufferSubData(gl.ARRAY_BUFFER, 0, list); }
+    this.showFrame(this.shown || 0);
+  }
+
+  // Marks loose pieces. numbers: a Set of places in model.bits.
+  choose(numbers) {
+    const { gl, corners } = this, list = [], groups = [];
+    this.model.draws.forEach(({ texture, start, count }) => {
+      const begin = list.length;
+      for (let k = start; k < start + count; k += 3) if (numbers.has(this.owners[k / 3])) list.push(corners[k], corners[k + 1], corners[k + 2]);
+      if (list.length > begin && texture >= 0) groups.push({ texture, start: begin, count: list.length - begin });
+    });
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.buffers[6]);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(list), gl.DYNAMIC_DRAW);
+    this.groups = groups;
+    this.chosen = list.length;
+  }
+
+  // The loose piece at a place of the picture (-1 to 1), or -1. whole: the camera.
+  bitAt(whole, x, y) {
+    const { spots, corners, owners, matrices } = this, all = spots.length / 3, out = new Float32Array(all * 4);
+    if (matrices && !this.weights) { this.weights = halves(fromBase64(this.model.weights)); this.bones = fromBase64(this.model.bones); }
+    for (let v = 0; v < all; v++) {
+      let p = [spots[v * 3], spots[v * 3 + 1], spots[v * 3 + 2]];
+      if (matrices) {
+        const sum = [0, 0, 0];
+        let total = 0;
+        for (let k = 0; k < 4; k++) {
+          const weight = this.weights[v * 4 + k], m = this.bones[v * 4 + k] * 16;
+          if (!weight) continue;
+          total += weight;
+          for (let i = 0; i < 3; i++) sum[i] += weight * (matrices[m + i] * p[0] + matrices[m + 4 + i] * p[1] + matrices[m + 8 + i] * p[2] + matrices[m + 12 + i]);
+        }
+        if (total > 0) p = sum.map(c => c / total);
+      }
+      const w = whole[3] * p[0] + whole[7] * p[1] + whole[11] * p[2] + whole[15];
+      for (let i = 0; i < 3; i++) out[v * 4 + i] = (whole[i] * p[0] + whole[i + 4] * p[1] + whole[i + 8] * p[2] + whole[i + 12]) / w;
+      out[v * 4 + 3] = w;
+    }
+    let best = Infinity, found = -1;
+    for (let k = 0; k < corners.length; k += 3) {
+      const [a, b, c] = [corners[k] * 4, corners[k + 1] * 4, corners[k + 2] * 4];
+      if (out[a + 3] <= 0 || out[b + 3] <= 0 || out[c + 3] <= 0) continue;
+      const side = (p, q) => (out[q] - out[p]) * (y - out[p + 1]) - (out[q + 1] - out[p + 1]) * (x - out[p]);
+      const one = side(b, c), two = side(c, a), three = side(a, b), sum = one + two + three;
+      if (one < 0 || two < 0 || three < 0 || !(sum > 0)) continue;  // beside it, or seen from behind
+      const depth = (one * out[a + 2] + two * out[b + 2] + three * out[c + 2]) / sum;
+      if (depth < best && owners[k / 3] !== 0xFFFF) { best = depth; found = owners[k / 3]; }
+    }
+    return found;
+  }
+
   // The pose and the face of a frame. place: where the whole model is, as a matrix.
   showFrame(frame, place = null) {
+    this.shown = frame;
     const gl = this.gl, skeleton = this.skeleton;
     const faces = skeleton.strengths(frame).filter(([, strength]) => strength), state = JSON.stringify(faces);
     if (state !== this.shaped) {
@@ -543,7 +626,7 @@ class Figure {
   // colors: part -> { old color: new color }
   setColors(colors) {
     const gl = this.gl, model = this.model;
-    const swaps = PART_NAMES.map(part => {
+    const swaps = model.partNames.map(part => {
       const own = model.swatches.filter(s => s.part === part), table = model.tables[part], changes = colors[part] || {};
       const targets = own.map(s => changes[s.color] ? [parseHex(s.color), parseHex(changes[s.color])] : null);
       if (!table || !targets.some(Boolean)) return null;
@@ -559,19 +642,20 @@ class Figure {
       };
     });
     model.textures.forEach((texture, n) => {
-      const state = JSON.stringify(texture.parts.map(p => colors[PART_NAMES[p]] || {}));
+      const paint = this.paints.get(texture.name);  // a painted texture is final
+      const state = paint ? paint : JSON.stringify(texture.parts.map(p => colors[model.partNames[p]] || {}));
       if (this.painted[n] === state) return;
       this.painted[n] = state;
-      const pixels = decodeTexture(texture, swaps.map((s, p) => texture.parts.includes(p) ? s : null));
+      const pixels = paint ? readLevel(paint.data, 0, paint.width, paint.height) : decodeTexture(texture, swaps.map((s, p) => texture.parts.includes(p) ? s : null));
       gl.bindTexture(gl.TEXTURE_2D, this.textures[n]);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, texture.width, texture.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, (paint || texture).width, (paint || texture).height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       gl.generateMipmap(gl.TEXTURE_2D);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     });
   }
 
-  // The outline has a width, or is left out.
-  draw(width) {
+  // The outline has a width. marked: whether chosen pieces stand out.
+  draw(width, marked = false) {
     const gl = this.gl, at = this.at;
     gl.bindVertexArray(this.array);
     if (this.matrices) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.pose); gl.activeTexture(gl.TEXTURE0); }
@@ -585,6 +669,18 @@ class Figure {
         gl.bindTexture(gl.TEXTURE_2D, this.textures[part.texture]);
         gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, part.start * 4);
       }
+    }
+    if (this.chosen && marked) {
+      gl.uniform1i(at.chosen, 1);
+      gl.depthFunc(gl.LEQUAL);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.buffers[6]);
+      for (const part of this.groups) {
+        gl.bindTexture(gl.TEXTURE_2D, this.textures[part.texture]);
+        gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, part.start * 4);
+      }
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.buffers[3]);
+      gl.depthFunc(gl.LESS);
+      gl.uniform1i(at.chosen, 0);
     }
     gl.bindVertexArray(null);
   }
@@ -918,15 +1014,22 @@ class Viewer {
 
   listen() {
     const canvas = this.canvas, held = new Map();
-    let gap = 0;
+    let gap = 0, still = null;
     canvas.addEventListener("contextmenu", e => e.preventDefault());
-    canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); held.set(e.pointerId, e); gap = 0; });
-    const drop = e => { held.delete(e.pointerId); gap = 0; };
+    canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); held.set(e.pointerId, e); gap = 0; still = held.size === 1 ? e : null; });
+    const drop = e => {
+      if (still && e.type === "pointerup" && this.onpick && this.model && !this.alone) {
+        const box = canvas.getBoundingClientRect(), found = this.figure.bitAt(this.whole, (e.clientX - box.left) / box.width * 2 - 1, 1 - (e.clientY - box.top) / box.height * 2);
+        this.onpick(found);
+      }
+      held.delete(e.pointerId); gap = 0; still = null;
+    };
     canvas.addEventListener("pointerup", drop);
     canvas.addEventListener("pointercancel", drop);
     canvas.addEventListener("pointermove", e => {
       const before = held.get(e.pointerId);
       if (!before || !this.model) return;
+      if (still && Math.hypot(e.clientX - still.clientX, e.clientY - still.clientY) > 4) still = null;  // a drag, not a click
       const dx = e.clientX - before.clientX, dy = e.clientY - before.clientY;
       held.set(e.pointerId, e);
       if (held.size === 2) {
@@ -1078,6 +1181,13 @@ class Viewer {
     this.drawNumbers(width, height);
   }
 
+  adjust(items) { this.figure.adjust(items); this.draw(); }
+
+  choose(numbers) { this.figure.choose(numbers); this.draw(); }
+
+  // paints: texture name -> { width, height, mips, data }
+  setPaints(paints) { this.figure.paints = paints; }
+
   setColors(colors) {
     if (!this.model) return;
     this.figure.setColors(colors);
@@ -1167,7 +1277,7 @@ class Viewer {
     const sun = lit && lit.suns.length ? lit.suns[0] : [0, 1, 2].map(i => rotate[i * 4] * light[0] + rotate[i * 4 + 1] * light[1] + rotate[i * 4 + 2] * light[2]);
     gl.uniform3f(this.at.light, ...sun);
     const line = Math.min(half, this.reach * .5) * .006;
-    if (!this.alone) this.figure.draw(line);
+    if (!this.alone) this.figure.draw(line, !alone);
     if (enemies) enemies.draw(this.frame, this.rate, line);
     gl.cullFace(gl.BACK);
     if (effects || scenery) {
