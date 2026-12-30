@@ -212,8 +212,14 @@ def battle_map():
     glow, prop, lost = (texts.index(part) for part in (b"artwork\\act\\common", b"artwork\\act\\FIRE", b"artwork\\lost"))
     cell = lambda z, x, high, change, top: struct.pack("<IhHHh", 1, high, 0, 0, change) \
         + bytes((z, x, 255, top, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255)) + bytes(14)
-    piece = lambda file, x: struct.pack("<3I6fI3f7I3f5I", 1, 0, 0, x, 0, 0, 0, 90, 0, 0, 2, 2, 2, 0, file, *[0] * 5, 1, .5, 1, *[0] * 5)
-    parts = [(b"TIMELINE", 1, bytes(28)), (b"MATERIAL", 1, struct.pack("<4I", 1, 0, glow, 0) + bytes(76)), (b"POSTFOG", 1, bytes(68)),
+    piece = lambda file, x: struct.pack("<3I6fI3f7I3f5I", 1, 0, 0, x, 0, 0, 0, 90, 0, 0, 1, .5, .25, 0, file, *[0] * 5, 2, 2, 2, *[0] * 5)
+    parts = [(b"TIMELINE", 1, bytes(28)), (b"MATERIAL", 1, struct.pack("<4I", 1, 0, glow, 0) + bytes(76)), (b"POST_CC", 2, struct.pack("<5I9f", 1, 0, 0, 2, 1, 1, 1.5, 1, .1, 0, 0, 1, .5, 1) + struct.pack("<5I9f", 1, 0, 0, 9, 0, *[1] * 9)),
+             (b"POSTFOG", 1, struct.pack("<5I12f", 1, 0, 0, 4, 1, 3, 1, .5, .75, .5, .25, 10, 30, 1, 0, 0, 1)),
+             (b"LIGHTAMB", 1, struct.pack("<3I10f", 1, 0, 0, 0, 0, 0, 0, 0, 0, .25, .5, 1, 2)),
+             (b"LIGHTDIR", 1, struct.pack("<3I10fI", 1, 0, 0, 0, 9, 0, 90, 0, 0, 1, 1, .5, 4, 1)),
+             (b"LIGHTPOT", 1, struct.pack("<3I11f", 1, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 1, 100, 5)),
+             (b"LIGHTSPT", 1, struct.pack("<3I11f", 1, 0, 0, 1, 2, 3, 90, 0, 0, 1, 0, 0, 200, 90)),
+             (b"SHDPARAM", 0, b"what comes next is new"), (b"NEWTHING", 1, bytes(20)),
              (b"PRIMPLAN", 1, struct.pack("<3I8fI4f3f3I", 1, 0, 0, 0, 1, 0, -90, 0, 180, 4, 2, 0, 1, .5, .5, .5, 4, 1, 2, 0, 0, 0)),
              (b"PRIMBOX", 1, bytes(99)), (b"MODEL3D", 3, piece(prop, 1) + piece(prop, 2) + piece(lost, 3)),
              (b"DIS6GND", 3, cell(0, 0, 30, -10, 0) + cell(0, 1, 10, 0, 0) + cell(0, 2, 10, 0, 255)), (b"STRBUFFS", len(texts), texts)]

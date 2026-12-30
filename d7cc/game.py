@@ -696,14 +696,14 @@ class Game:
         out = {"known": acts is not None, "things": [], "models": [], "missing": []}
         named = {row["enumName"]: row for row in self.tables["model"].values()} if acts else {}
         for thing, steps in acts.things.items() if acts else ():
-            row = None
+            row, light, filters = None, None, []
             if thing.kind == "model":
                 row = named.get(thing.source) or self.tables["model"].get(thing.source)
             label = thing.source.replace("\\", "/").rsplit("/", 1)[-1] if thing.kind == "map" else \
                 "the sky" if "SPHERE" in (row["enumName"] if row else str(thing.source)) else "a model"
             try:
                 if thing.kind == "map":
-                    made, lost = scenery.read_map(self.assets, thing.source)
+                    made, lost, light, filters = scenery.read_map(self.assets, thing.source)
                     if lost:
                         out["missing"].append("%d piece%s of %s" % (lost, "s" if lost > 1 else "", label))
                 elif row:
@@ -715,12 +715,13 @@ class Game:
                 continue
             first = len(out["models"])
             out["models"] += [model for model, _ in made]
-            out["things"].append({"steps": steps, "pieces": [[first + n, spots] for n, (_, spots) in enumerate(made)]})
+            out["things"].append({"steps": steps, "pieces": [[first + n, spots] for n, (_, spots) in enumerate(made)],
+                                  "light": light, "filters": filters})
         out["missing"] = list(dict.fromkeys(out["missing"]))
         return out
 
     def screen(self, spec, ident):
-        """Fades and blur of the screen and what the script does to the camera of the scene."""
+        """Fades, blur and color filters of the screen and what the script does to the camera of the scene."""
         acts = self._stage(spec, ident)[1]
         return {"known": acts is not None, "fades": acts.fades if acts else [], "camera": acts.camera if acts else [],
                 "shakes": acts.shakes if acts else [], "blurs": acts.blurs if acts else []}

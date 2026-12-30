@@ -1,5 +1,5 @@
 """What a skill script does besides moving the character, by frame: sounds, the background,
-the enemies, fades and blur of the screen, and changes of the camera."""
+the enemies, fades, blur and color filters of the screen, and changes of the camera."""
 import re
 
 from . import script
@@ -9,6 +9,7 @@ FOREVER = 1 << 30
 MAX_EVENTS = 5000
 MAX_ENEMIES = 32
 MAX_BLURS = 8
+FILTERS = (("sepia", "sepia"), ("negaposi", "negative"))
 SCENE = re.compile(r"_[1-9]$")
 ENEMY = re.compile(r"arg\.(?:target|baseTarget)\.(\d+)$")
 # Red, green, blue and how solid it is
@@ -45,7 +46,8 @@ class Color(Unknown):
 
 
 class Blur(Unknown):
-    """An effect over the whole picture. "mix" lays the last picture over the new one, "soft" is an even blur."""
+    """An effect over the whole picture. "mix" lays the last picture over the new one, "soft" is an even blur,
+    "sepia" and "negative" are color filters."""
 
     def __init__(self, kind, start, steps):
         super().__init__()
@@ -220,10 +222,12 @@ class Stage:
     def do_PostEffectCreate(self, given):
         """(layer, name of the effect, transform at the start, {transform, frame, fade}...)"""
         name = given[1].label if isinstance(given[1], Name) else given[1]
-        if type(name) is not str or "blur" not in name.lower() or len(self.blurs) >= MAX_BLURS or self.frame >= FOREVER:
+        name = name.lower() if type(name) is str else ""
+        kind = next((kind for part, kind in FILTERS if part in name), None)
+        if not kind and "blur" not in name or len(self.blurs) >= MAX_BLURS or self.frame >= FOREVER:
             return Unknown()
         steps = []
-        if "gaussian" not in name.lower():
+        if not kind and "gaussian" not in name:
             steps = [[0, key, value, 0] for key, value in _transform(given[2]).items()]
             for table in given[3:]:
                 values = table.list() if isinstance(table, Table) else []
@@ -232,7 +236,7 @@ class Stage:
                     for key, value in _transform(values[0]).items():
                         self.add(steps, [int(_number(frame, 0, 0)), key, value, fade.frames if isinstance(fade, Fade) else 0])
             steps.sort(key=lambda step: step[0])
-        blur = Blur("mix" if steps else "soft", self.frame, steps)
+        blur = Blur(kind or ("mix" if steps else "soft"), self.frame, steps)
         self.blurs.append(blur)
         self.add(self.now.blurs, blur.event)
         return blur

@@ -8,10 +8,16 @@ name in the text at the end (STRBUFFS). Used here:
             bytes: +12 z, +13 x, +15 material of the top, +18 material of the sides, 255 is none
   PRIMPLAN  a flat piece: +12 place, +24 turn, +36 width and length, +44 material, +64 and +72
             how often the picture repeats. Unturned it lies flat and faces up.
-  MODEL3D   a model: +12 place, +24 turn, +40 size, +56 file, +80 color
+  MODEL3D   a model: +12 place, +24 turn, +36 how clear, +40 color, +56 file, +80 size
+  LIGHT...  LIGHTAMB from everywhere, LIGHTDIR the sun, LIGHTPOT lamps, LIGHTSPT spotlights: +12 place,
+            +24 turn, +36 color, +48 power, +52 how far a lamp reaches or how wide a spotlight is
+  POST_CC   colors of the picture: +12 order, +16 on, then gamma, offset and factor for brightness, red and blue
+  POSTFOG   +12 order, +16 on, then start, end and color of the fog by height and of the one by distance
+Colors are stored as blue, green, red, those of the fog with alpha before.
 """
 import math
 import posixpath
+import re
 import struct
 from array import array
 
@@ -23,9 +29,11 @@ MAGIC = b"DISGAEA6MAPVER10"
 NAMES = [name.ljust(8, b"\0") for name in (
     b"TIMELINE", b"ENVBG", b"MATERIAL", b"POST_CC", b"POSTFOG", b"POSTGLAR", b"POSTHBAO", b"POSTSSAO", b"POSTSSLR",
     b"POSTTONE", b"LIGHTAMB", b"LIGHTDIR", b"LIGHTPOT", b"LIGHTSPT", b"PRIMPLAN", b"PRIMBOX", b"PRIMCYL", b"MODEL3D",
-    b"DIS6UNIT", b"FFEECT", b"DIS6GND", b"DIS6GNDG", b"STRBUFFS")]
-SIZES = {"MATERIAL": 92, "PRIMPLAN": 88, "MODEL3D": 112, "DIS6GND": 40}
+    b"DIS6UNIT", b"FFEECT", b"DIS6GND", b"DIS6GNDG", b"SHDPARAM", b"GROUP", b"STRBUFFS")]
+SIZES = {"MATERIAL": 92, "PRIMPLAN": 88, "MODEL3D": 112, "DIS6GND": 40, "LIGHTAMB": 52, "LIGHTDIR": 56, "LIGHTPOT": 56, "LIGHTSPT": 56, "POST_CC": 56, "POSTFOG": 68}
+NAME = re.compile(rb"[A-Z][A-Z0-9_]{1,7}\0*$")
 MAX_RECORDS = 40000
+MAX_LAMPS = 16
 MAX_MODELS = 80
 
 
@@ -49,19 +57,19 @@ def chunks(data):
     out, at = {}, 16
     while at + 12 <= len(data) and data[at:at + 8] in NAMES:
         name, count = data[at:at + 8].rstrip(b"\0").decode("ascii"), struct.unpack_from("<I", data, at + 8)[0]
+        size = SIZES.get(name, 0)
         if name == "STRBUFFS":
             out[name] = [data[at + 12:]]
             return out
         first = at + 12
         if count > MAX_RECORDS:
             raise AssetError("damaged battle map")
-        if name in SIZES:
-            at = first + count * SIZES[name]
-        elif count:  # nothing in it is needed
-            at = min((spot for spot in (data.find(n, first) for n in NAMES) if spot >= 0), default=len(data))
-        else:
-            at = first
-        out[name] = [data[k:k + SIZES[name]] for k in range(first, at, SIZES[name])] if name in SIZES else [b""] * count
+        at = first + count * size
+        if size and not NAME.match(data[at:at + 8]):
+            raise AssetError("a battle map of a kind the tool does not know")
+        if (count and not size) or data[at:at + 8] not in NAMES:  # of an unknown size, or something unknown follows
+            at = min((spot for spot in (data.find(n, at) for n in NAMES) if spot >= 0), default=len(data))
+        out[name] = [data[first + k * size:first + (k + 1) * size] for k in range(count)] if size else [b""] * count
     raise AssetError("a battle map of a kind the tool does not know")
 
 
@@ -109,6 +117,52 @@ def _planes(rows, surface, count):
             surface.add(material, corners, turned((0, 1, 0), turn), ((0, 0), (0, along), (across, along), (across, 0)))
 
 
+def _numbers(row, start, count):
+    out = struct.unpack_from("<%df" % count, row, start)
+    if not all(abs(v) < 1e9 for v in out):  # also refuses what is not a number
+        raise AssetError("damaged battle map")
+    return list(out)
+
+
+def _light(parts):
+    """The lights of a map, or None. Colors are red, green, blue and already have the power in them."""
+    ambient, suns, lamps = [0, 0, 0], [], []
+    for r in parts.get("LIGHTAMB", ()):
+        blue, green, red, power = _numbers(r, 36, 4)
+        ambient = [a + c * power for a, c in zip(ambient, (red, green, blue))]
+    for name in ("LIGHTDIR", "LIGHTPOT", "LIGHTSPT"):
+        for r in parts.get(name, ()):
+            *place, a, b, c, blue, green, red, power = _numbers(r, 12, 10)
+            color, aim = [red * power, green * power, blue * power], list(turned((0, 0, 1), (a, b, c)))
+            if name == "LIGHTDIR":
+                suns.append({"from": [-v for v in aim], "color": color})
+                continue
+            last, = _numbers(r, 52, 1)
+            lamps.append({"place": place, "color": color, "reach": last if name == "LIGHTPOT" else 0,
+                          "aim": aim, "wide": math.cos(math.radians(min(max(last, 1), 180)) / 2) if name == "LIGHTSPT" else -2})
+    if not (any(ambient) or suns or lamps):
+        return None
+    lamps.sort(key=lambda lamp: -max(lamp["color"]))
+    return {"ambient": ambient, "suns": suns[:2], "lamps": lamps[:MAX_LAMPS]}
+
+
+def _filters(parts):
+    """What the map does to the finished picture, in the order of the game."""
+    out = []
+    for r in parts.get("POST_CC", ()):
+        if struct.unpack_from("<I", r, 16)[0]:
+            values = _numbers(r, 20, 9)
+            out.append((struct.unpack_from("<i", r, 12)[0],
+                        {"kind": "correct", "gamma": values[:3], "offset": values[3:6], "factor": values[6:]}))
+    for r in parts.get("POSTFOG", ()):
+        if struct.unpack_from("<I", r, 16)[0]:
+            v, fog = _numbers(r, 20, 12), {"kind": "fog"}
+            for name, (start, end, solid, blue, green, red) in (("height", v[:6]), ("distance", v[6:])):
+                fog[name] = {"start": start, "long": start - end if name == "height" else end - start, "color": [red, green, blue, solid]}
+            out.append((struct.unpack_from("<i", r, 12)[0], fog))
+    return [made for _, made in sorted(out, key=lambda pair: -pair[0])]
+
+
 def _half(value):
     return struct.pack("<e", min(max(value, -60000), 60000))
 
@@ -148,7 +202,7 @@ def _drawn(assets, surface, pictures):
 
 
 def read_map(assets, path):
-    """[(drawable, [{place, turn, size, tint}])] of a battle map, and how many models were left out."""
+    """[(drawable, [{place, turn, size, tint}])] of a battle map, how many models were left out, its light and its filters."""
     data = assets.read(path)
     try:
         return _read_map(assets, unpack(data)[1] if data[:16] != MAGIC else data)
@@ -170,9 +224,8 @@ def _read_map(assets, data):
     lost, places = len(parts.get("PRIMBOX", ())) + len(parts.get("PRIMCYL", ())), {}
     for r in parts.get("MODEL3D", ()):
         name = text(struct.unpack_from("<I", r, 56)[0])
-        place, turn, size, tint = (list(struct.unpack_from("<3f", r, at)) for at in (12, 24, 40, 80))
-        if not all(map(math.isfinite, place + turn + size + tint)):
-            raise AssetError("damaged battle map")
+        place, turn, tint, size = (_numbers(r, at, 3) for at in (12, 24, 40, 80))
+        tint.reverse()
         places.setdefault(game_path(name, ".nmbm"), []).append({"place": place, "turn": turn, "size": size, "tint": tint})
     for number, (name, spots) in enumerate(places.items()):
         try:
@@ -181,7 +234,7 @@ def _read_map(assets, data):
             out.append((effects.read(assets, name, None), spots))
         except AssetError:
             lost += len(spots)
-    return out, lost
+    return out, lost, _light(parts), _filters(parts)
 
 
 def read_model(assets, row, picture):

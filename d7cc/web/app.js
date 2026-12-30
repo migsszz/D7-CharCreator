@@ -3,7 +3,7 @@ const token = document.querySelector("meta[name=d7cc-token]").content;
 const view = document.getElementById("view");
 const messageBox = document.getElementById("message");
 let data = null, state = null, dirty = false, messageTimer, viewer = null;
-let soundVolume = .6, voiceLanguage = "jp", enemyId = null, manyEnemies = true, damageShown = true, damageAmount = 12345;  // kept while the page is open
+let soundVolume = .6, voiceLanguage = "jp", enemyId = null, manyEnemies = true, damageShown = true, damageAmount = 12345, mapLight = true;  // kept while the page is open
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -291,14 +291,17 @@ function lookSection(spec, colors, touch) {
     const lost = data && viewer.effects.missing;
     return lost && `${pictures(lost)} of this scene could not be found, so a few effects are left out.`;
   });
+  const lightBox = el("input", { type: "checkbox", checked: mapLight, onchange: () => { viewer.mapLight = mapLight = lightBox.checked; viewer.draw(); } });
+  const lightLabel = el("label", {}, lightBox, " Use the light, fog and colors of the map");
   const scenery = extra("Show the ground and the sky (never part of your pictures)", "/api/scenery", "Loading the background...", data => {
     viewer.setScenery(data);
+    viewer.mapLight = mapLight;
     if (!data) return "";
     if (!data.known) return "The script of this skill could not be followed, so its background is not known.";
     const lost = viewer.scenery ? viewer.scenery.missing : 0;
     const missing = data.missing.concat(lost ? [pictures(lost)] : []);
     return missing.length ? `Not found in the game files: ${missing.join(", ")}.` : data.things.length ? "" : "This skill has no background of its own.";
-  });
+  }, { more: [el("div", {}, lightLabel)] });
   const enemies = new Map();
   const enemyModel = id => {
     if (!enemies.has(id)) {
@@ -350,7 +353,7 @@ function lookSection(spec, colors, touch) {
         : "The game shows the number of this skill after the scene. Here it appears with the first hit.";
     return model.stand ? "" : `${nameOf(id)} has no animations, so it does not move.`;
   }, { more: [" ", enemyCount, enemyBox, numberLine, numberNote], ask: () => ({ enemy: enemyId, many: manyEnemies }), changed: () => audio.again() });
-  const screen = extra("Show fades, shakes, blur and camera moves of the script", "/api/screen", "Loading the screen effects...", data => {
+  const screen = extra("Show fades, shakes, blur, color filters and camera moves of the script", "/api/screen", "Loading the screen effects...", data => {
     viewer.setScreen(data);
     return data && !data.known ? "The script of this skill could not be followed, so its screen effects are not known." : "";
   });

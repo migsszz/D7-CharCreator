@@ -321,7 +321,9 @@ class Looks(Case):
         ground, sky = out["things"]
         self.assertEqual(ground["steps"][-3:], [[0, "shown", True, 0], [0, "place", [-7.5, -1, 0], 0], [2, "place", [0, 0, 4], 10]])
         self.assertEqual([(n, len(spots)) for n, spots in ground["pieces"]], [(0, 1), (1, 2)])
-        self.assertEqual(ground["pieces"][1][1][1], {"place": [2, 0, 0], "turn": [0, 90, 0], "size": [2, 2, 2], "tint": [1, .5, 1]})
+        self.assertEqual(ground["pieces"][1][1][1], {"place": [2, 0, 0], "turn": [0, 90, 0], "size": [2, 2, 2], "tint": [.25, .5, 1]})
+        self.check_light(ground["light"], ground["filters"])
+        self.assertEqual((sky["light"], sky["filters"]), (None, []))
         flat = out["models"][0]
         self.assertEqual((flat["missing"], flat["materials"][0]["texture"], len(flat["draws"])), (0, 0, 1))
         spots = read(flat["positions"])
@@ -348,6 +350,33 @@ class Looks(Case):
             files = type("Files", (), {"read": lambda self, name: bad})()
             with self.assertRaises(AssetError):
                 scenery.read_map(files, "x.ced")
+
+    def check_light(self, light, filters):
+        self.assertEqual(light["ambient"], [2, 1, .5])
+        sun, = light["suns"]
+        self.assertEqual(([round(v, 3) + 0 for v in sun["from"]], sun["color"]), ([0, 1, 0], [2, 4, 4]))
+        spot, lamp = light["lamps"]
+        self.assertEqual(lamp, {"place": [1, 2, 3], "color": [100, 0, 0], "reach": 5, "aim": [0, 0, 1], "wide": -2})
+        self.assertEqual((spot["color"], [round(v, 3) + 0 for v in spot["aim"]], round(spot["wide"], 3), spot["reach"]),
+                         ([0, 0, 200], [0, -1, 0], .707, 0))
+        self.assertEqual(filters, [
+            {"kind": "fog", "height": {"start": 3, "long": 2, "color": [.25, .5, .75, .5]}, "distance": {"start": 10, "long": 20, "color": [1, 0, 0, 1]}},
+            {"kind": "correct", "gamma": [1, 1.5, 1], "offset": [struct.unpack("<f", struct.pack("<f", .1))[0], 0, 0], "factor": [1, .5, 1]}])
+
+    def test_filters_of_scripts(self):
+        text = b"""local module = {}
+        function module.main(arg)
+          ModelAddModel(arg.actor, 1, "one")
+          local old = PostEffectCreate(1, "CPostEffect_Sepia")
+          Wait(3)
+          PostEffectCreate(1, "CPostEffect_Negaposi")
+          PostEffectCreate(1, "CPostEffect_ChromaticAberration", 1)
+          BaseDelete(old)
+        end
+        return module"""
+        rows = [{"id": 1, "enumName": "one"}]
+        self.assertEqual([(b["kind"], b["start"], b["end"], b["steps"]) for b in stage.read(text, rows, rows[0], 0).blurs],
+                         [("sepia", 0, 3, []), ("negative", 3, None, [])])
 
     def test_sounds(self):
         out = self.game.heard(self.spec(1011), "503.0")
@@ -380,9 +409,10 @@ class Looks(Case):
         self.assertEqual(self.game.screen(self.spec(1011), "501.0"), {"known": False, "fades": [], "camera": [], "shakes": [], "blurs": []})
 
     def test_blur(self):
-        mix, soft = self.game.screen(self.spec(1011), "504.0")["blurs"]
+        mix, soft, old = self.game.screen(self.spec(1011), "504.0")["blurs"]
         self.assertEqual((mix["kind"], mix["start"], mix["end"]), ("mix", 4, 6))
         self.assertEqual((soft["kind"], soft["start"], soft["end"], soft["steps"]), ("soft", 4, 6, []))
+        self.assertEqual((old["kind"], old["start"], old["end"]), ("sepia", 4, 6))
         middle = [960, 540, 0]
         self.assertEqual(mix["steps"], [
             [0, "place", middle, 0], [0, "turn", [0, 0, 0], 0], [0, "size", [1.1, 1.1, 1], 0], [0, "color", [1, 1, 1, .2], 0],

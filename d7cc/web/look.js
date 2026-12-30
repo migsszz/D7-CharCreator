@@ -107,7 +107,7 @@ void main() {
 const EFFECT_VERTEX = `#version 300 es
 in vec3 position; in vec3 normal; in vec2 uv; in vec4 weights; in uvec4 bones; in vec4 tint;
 uniform mat4 camera; uniform mat4 node; uniform float grow; uniform highp sampler2D joints; uniform vec2 offset;
-out vec2 place; out vec3 facing; out vec4 shade;
+out vec2 place; out vec3 facing; out vec4 shade; out vec3 spot;
 mat4 joint(uint n) {
   int y = int(n);
   return mat4(texelFetch(joints, ivec2(0, y), 0), texelFetch(joints, ivec2(1, y), 0), texelFetch(joints, ivec2(2, y), 0), texelFetch(joints, ivec2(3, y), 0));
@@ -118,16 +118,38 @@ void main() {
   if (all > 0.0) move = (joint(bones.x) * weights.x + joint(bones.y) * weights.y + joint(bones.z) * weights.z + joint(bones.w) * weights.w) / all;
   vec3 way = mat3(move) * normal;
   place = uv + offset; facing = way; shade = tint;
-  gl_Position = camera * vec4((move * vec4(position, 1.0)).xyz + way / max(length(way), 1e-6) * grow, 1.0);
+  spot = (move * vec4(position, 1.0)).xyz + way / max(length(way), 1e-6) * grow;
+  gl_Position = camera * vec4(spot, 1.0);
 }`;
+const MAX_LAMPS = 16;  // same as in scenery.py
+// The colors and places of the lights of a map come from the game. How bright they make the ground is made to look right here.
 const EFFECT_PIXEL = `#version 300 es
 precision highp float;
-in vec2 place; in vec3 facing; in vec4 shade;
+in vec2 place; in vec3 facing; in vec4 shade; in vec3 spot;
+uniform bool mapped; uniform vec3 around; uniform float bright;
+uniform vec3 sunFrom[2]; uniform vec3 sunColor[2];
+uniform int lamps; uniform vec4 lampPlace[${MAX_LAMPS}]; uniform vec3 lampColor[${MAX_LAMPS}]; uniform vec4 lampAim[${MAX_LAMPS}];
 uniform sampler2D paint; uniform vec3 light; uniform vec4 color; uniform float line; uniform float lit; uniform float cut;
 out vec4 result;
+vec3 lighting(vec3 up) {
+  vec3 sum = around;
+  for (int i = 0; i < 2; i++) sum += sunColor[i] * max(dot(up, sunFrom[i]), 0.0) / 3.1416;
+  for (int i = 0; i < lamps; i++) {
+    vec3 way = lampPlace[i].xyz - spot;
+    float far = length(way), reach = lampPlace[i].w, edge = reach > 0.0 ? clamp(1.0 - pow(far / reach, 4.0), 0.0, 1.0) : 1.0;
+    way /= max(far, 1e-4);
+    float cone = lampAim[i].w < -1.0 ? 1.0 : smoothstep(lampAim[i].w, mix(lampAim[i].w, 1.0, 0.2), dot(-way, lampAim[i].xyz));
+    sum += lampColor[i] * max(dot(up, way), 0.0) * edge * edge * cone / (39.48 * max(far * far, 0.25));
+  }
+  sum = max(sum * bright, 0.0);
+  float top = max(max(sum.r, sum.g), sum.b), over = max(top - 1.0, 0.0);
+  if (over > 0.0) sum *= (1.0 + over / (1.0 + over) * 0.8) / top;  // very bright, but still of the same color
+  return pow(sum, vec3(1.0 / 2.2));
+}
 void main() {
   vec4 base = texture(paint, place) * shade * color;
   if (base.a <= cut) discard;
+  if (mapped && dot(facing, facing) > 0.0) { result = vec4(base.rgb * lighting(normalize(facing)), cut < 0.0 ? base.a : 1.0); return; }
   float sun = lit > 0.5 && dot(facing, facing) > 0.0 ? smoothstep(-0.12, -0.04, dot(normalize(facing), light)) : 1.0;
   result = vec4(line > 0.5 ? base.rgb * 0.25 : base.rgb * mix(vec3(0.80, 0.76, 0.84), vec3(1.0), sun), cut < 0.0 ? base.a : 1.0);
 }`;
@@ -238,7 +260,7 @@ function makeProgram(gl, vertex, pixel, inputs) {
   const at = {};
   for (let i = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i--;) {
     const { name } = gl.getActiveUniform(program, i);
-    at[name] = gl.getUniformLocation(program, name);
+    at[name.replace("[0]", "")] = gl.getUniformLocation(program, name);  // lists are called name[0]
   }
   return { program, at };
 }
@@ -329,7 +351,7 @@ class Effects {
   }
 
   // Draws the solid things or the see-through ones of a list.
-  draw({ solid, clear, pose }, see, camera, light, width) {
+  draw({ solid, clear, pose }, see, camera, light, width, map) {
     const gl = this.gl, at = this.at;
     gl.useProgram(this.program);
     gl.bindVertexArray(this.array);
@@ -337,6 +359,11 @@ class Effects {
     gl.uniformMatrix4fv(at.camera, false, camera);
     gl.uniform3f(at.light, ...light);
     gl.uniform1i(at.joints, 1);
+    if (map) {
+      gl.uniform3f(at.around, ...map.ambient); gl.uniform1f(at.bright, map.bright); gl.uniform1i(at.lamps, map.lamps);
+      gl.uniform3fv(at.sunFrom, map.sunFrom); gl.uniform3fv(at.sunColor, map.sunColor);
+      gl.uniform4fv(at.lampPlace, map.lampPlace); gl.uniform3fv(at.lampColor, map.lampColor); gl.uniform4fv(at.lampAim, map.lampAim);
+    }
     if (pose) {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.pose);
@@ -350,6 +377,7 @@ class Effects {
       gl.uniform1f(at.line, line ? 1 : 0);
       gl.uniform1f(at.grow, line);
       gl.uniform1f(at.cut, material.kind === "test" ? .5 : material.kind === "opaque" ? 0 : -1);
+      gl.uniform1i(at.mapped, map && material.glow < .5 && material.kind !== "add" && material.kind !== "sub" ? 1 : 0);
       gl.uniform1f(at.lit, material.kind === "opaque" && material.glow < .5 ? 1 : 0);
       gl.uniformMatrix4fv(at.node, false, item.matrix);
       gl.uniform4f(at.color, ...item.color);
@@ -379,21 +407,52 @@ class Effects {
 class Scenery {
   constructor(gl, data, program) {
     this.models = data.models.map(model => new Effects(gl, model, program));
-    this.things = data.things.map(({ steps, pieces }) => ({ steps, pieces: pieces.map(([model, spots]) =>
+    this.things = data.things.map(({ steps, pieces, light, filters }) => ({ steps, light, filters, pieces: pieces.map(([model, spots]) =>
       [this.models[model], spots.map(s => s && { at: compose(s.size, angles(s.turn), s.place), tint: s.tint })]) }));
     this.missing = this.models.reduce((sum, m) => sum + m.missing, 0);
   }
 
   free() { this.models.forEach(m => m.free()); }
 
-  lists(frame, eye) {
+  // The map that gives its light and filters in a frame, and where it is, or nothing.
+  map(frame) {
+    for (const { steps, light, filters } of this.things) {
+      const { place, turn, size, shown } = stateAt(steps, frame);
+      if (shown && (light || filters.length)) return { light, filters, whole: compose(size, angles(turn), place) };
+    }
+    return null;
+  }
+
+  // The light of a map as the shader wants it, or null.
+  lighting(map) {
+    if (!map || !map.light) return null;
+    const { ambient, suns, lamps } = map.light, m = map.whole;
+    const turned = v => {
+      const out = [0, 1, 2].map(k => m[k] * v[0] + m[k + 4] * v[1] + m[k + 8] * v[2]), long = Math.hypot(...out) || 1;
+      return out.map(c => c / long);
+    };
+    const size = Math.cbrt(Math.abs(m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])));
+    const out = { ambient, lamps: lamps.length, suns: suns.map(s => turned(s.from)), sunFrom: new Float32Array(6), sunColor: new Float32Array(6),
+      lampPlace: new Float32Array(4 * MAX_LAMPS), lampColor: new Float32Array(3 * MAX_LAMPS), lampAim: new Float32Array(4 * MAX_LAMPS) };
+    suns.forEach((s, n) => { out.sunFrom.set(out.suns[n], n * 3); out.sunColor.set(s.color, n * 3); });
+    lamps.forEach(({ place, color, reach, aim, wide }, n) => {
+      out.lampPlace.set([...[0, 1, 2].map(k => m[k] * place[0] + m[k + 4] * place[1] + m[k + 8] * place[2] + m[k + 12]), reach * size], n * 4);
+      out.lampColor.set(color.map(c => c * size * size), n * 3); out.lampAim.set([...turned(aim), wide], n * 4);
+    });
+    // Flat ground without lamps never gets brighter than its picture.
+    out.bright = 1 / Math.max(1, ...[0, 1, 2].map(k => ambient[k] + suns.reduce((sum, s, n) => sum + s.color[k] * Math.max(0, out.suns[n][1]) / Math.PI, 0)));
+    return out;
+  }
+
+  // light: from lighting(), for the pieces of the map
+  lists(frame, eye, light) {
     const out = [];
-    for (const { steps, pieces } of this.things) {
+    for (const { steps, pieces, light: own } of this.things) {
       const { place, turn, size, shown } = stateAt(steps, frame);
       if (!shown) continue;
       const whole = compose(size, angles(turn), place);
       for (const [model, spots] of pieces) for (const spot of spots)
-        out.push(model.list(frame % model.frames, eye, spot ? multiply(whole, spot.at) : whole, spot ? spot.tint : undefined));
+        out.push(Object.assign(model.list(frame % model.frames, eye, spot ? multiply(whole, spot.at) : whole, spot ? spot.tint : undefined), { map: own && light }));
     }
     return out;
   }
@@ -563,16 +622,46 @@ void main() {
     color = vec4(found.rgb * tint.rgb, tint.a * (upright ? found.a : 1.));
   }
 }`;
+// Color filters. The formulas of fog and color correction are the ones of the game.
+const FILTER_PIXEL = `#version 300 es
+precision highp float;
+uniform sampler2D picture; uniform highp sampler2D depth;
+uniform int kind;
+uniform vec3 gamma; uniform vec3 offset; uniform vec3 factor;
+uniform vec4 high; uniform vec4 deep; uniform vec4 ranges;  // fog colors, then start and length by height and by distance
+uniform vec4 sight; uniform vec2 edges;  // the height of the camera, and how it changes to the right, up and ahead; near and far
+in vec2 at;
+out vec4 color;
+float part(float gone, float all) { return all == 0. ? step(0., gone) : clamp(gone / all, 0., 1.); }
+void main() {
+  vec3 c = texture(picture, at).rgb;
+  if (kind == 0) c = vec3(1) - c;
+  else if (kind == 1) c = vec3(dot(c, vec3(.299, .587, .114))) * vec3(1.07, .92, .7);
+  else if (kind == 2) {
+    vec3 y = vec3(dot(c, vec3(.299, .587, .114)), dot(c, vec3(.5, -.419, -.081)) + .5, dot(c, vec3(-.169, -.332, .5)) + .5);
+    y = (pow(abs(y), gamma) - vec3(0, .5, .5)) * factor + offset;
+    c = vec3(y.x + 1.402 * y.y, y.x - .714 * y.y - .344 * y.z, y.x + 1.772 * y.z);
+  } else {
+    float z = texture(depth, at).r * 2. - 1., ahead = 2. * edges.x * edges.y / (edges.x + edges.y - z * (edges.y - edges.x));
+    vec2 to = at * 2. - 1.;
+    float height = sight.x + ahead * (to.x * sight.y + to.y * sight.z + sight.w);
+    c = mix(c, high.rgb, part(ranges.x - height, ranges.y) * high.a);
+    c = mix(c, deep.rgb, part(ahead - ranges.z, ranges.w) * deep.a);
+  }
+  color = vec4(clamp(c, 0., 1.), 1);
+}`;
+const FILTERS = { negative: 0, sepia: 1, correct: 2, fog: 3 };
 // The picture as the game's scripts see it, with 0, 0 at the upper left
 const WIDE = 1920, HIGH = 1080, PAGE = [2 / WIDE, 0, 0, 0, 0, -2 / HIGH, 0, 0, 0, 0, 0, 0, -1, 1, 0, 1];
 const FULL = [2, 0, 0, 0, 0, -2, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1];
 const NOTHING = new Float32Array(2);
 
-// Flat pictures over the scene: damage numbers, and the blur that some skills use.
+// Flat pictures over the scene: damage numbers, blur and color filters.
 class Overlay {
   constructor(gl) {
     this.gl = gl;
     Object.assign(this, makeProgram(gl, QUAD_VERTEX, QUAD_PIXEL, ["position"]));
+    this.filters = makeProgram(gl, QUAD_VERTEX, FILTER_PIXEL, ["position"]);
     this.array = gl.createVertexArray();
     gl.bindVertexArray(this.array);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -603,12 +692,12 @@ class Overlay {
     gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE);
   }
 
-  texture(width, height) {
+  texture(width, height, kind = this.gl.RGBA8) {
     const { gl } = this, texture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    if (width) gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
-    for (const key of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, key, gl.LINEAR);
+    if (width) gl.texStorage2D(gl.TEXTURE_2D, 1, kind, width, height);
+    for (const key of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, key, kind === gl.RGBA8 ? gl.LINEAR : gl.NEAREST);
     for (const key of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, key, gl.CLAMP_TO_EDGE);
     return texture;
   }
@@ -644,7 +733,7 @@ class Overlay {
     const { gl } = this;
     if (!this.size) return;
     for (const { texture, frame } of [this.now, this.spare, ...this.trails.values()]) { gl.deleteTexture(texture); gl.deleteFramebuffer(frame); }
-    gl.deleteFramebuffer(this.raw);
+    gl.deleteFramebuffer(this.raw); gl.deleteFramebuffer(this.deep.frame); gl.deleteTexture(this.deep.texture);
     this.buffers.forEach(b => gl.deleteRenderbuffer(b));
     this.trails.clear();
     this.size = ""; this.last = null;
@@ -656,6 +745,9 @@ class Overlay {
     this.forget();
     this.size = size; this.width = width; this.height = height;
     this.now = this.target(width, height); this.spare = this.target(width, height);
+    this.deep = { texture: this.texture(width, height, gl.DEPTH_COMPONENT24), frame: gl.createFramebuffer() };
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.deep.frame);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.deep.texture, 0);
     this.raw = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.raw);
     this.buffers = [[gl.RGBA8, gl.COLOR_ATTACHMENT0], [gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT]].map(([kind, place]) => {
@@ -667,11 +759,38 @@ class Overlay {
     });
   }
 
-  copy(from, to) {
+  copy(from, to, kind = this.gl.COLOR_BUFFER_BIT) {
     const { gl, width, height } = this;
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, from);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to);
-    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, kind, gl.NEAREST);
+  }
+
+  // Changes the colors of the picture. sight: from the viewer, for fog.
+  filter(change, sight) {
+    const { gl } = this, { program, at } = this.filters;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.spare.frame);
+    gl.useProgram(program);
+    gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+    gl.uniformMatrix4fv(at.matrix, false, FULL);
+    gl.uniform1i(at.upright, 0); gl.uniform1i(at.kind, FILTERS[change.kind]);
+    gl.uniform1i(at.picture, 0); gl.uniform1i(at.depth, 1);
+    if (change.kind === "correct") for (const name of ["gamma", "offset", "factor"]) gl.uniform3f(at[name], ...change[name]);
+    if (change.kind === "fog") {
+      const { height, distance } = change;
+      gl.uniform4f(at.high, ...height.color); gl.uniform4f(at.deep, ...distance.color);
+      gl.uniform4f(at.ranges, height.start, height.long, distance.start, distance.long);
+      gl.uniform4f(at.sight, ...sight.heights); gl.uniform2f(at.edges, sight.near, sight.far);
+    }
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.deep.texture);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.now.texture);
+    gl.bindVertexArray(this.array);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE);
+    [this.now, this.spare] = [this.spare, this.now];
   }
 
   // Lays the last picture of a blur over the new one, and keeps the result for the next frame.
@@ -785,7 +904,7 @@ class Viewer {
     if (!gl) throw new Error("This browser cannot show 3D models (WebGL 2 is off).");
     Object.assign(this, makeProgram(gl, VERTEX_SHADER, PIXEL_SHADER, ["position", "normal", "uv", "weights", "bones"]));
     gl.useProgram(this.program);
-    this.effects = this.scenery = this.enemies = this.screen = this.amount = null; this.alone = false;
+    this.effects = this.scenery = this.enemies = this.screen = this.amount = null; this.alone = false; this.mapLight = true;
     this.figure = new Figure(gl, this);
     gl.uniform1i(this.at.joints, 1);
     gl.enable(gl.DEPTH_TEST);
@@ -918,12 +1037,15 @@ class Viewer {
 
   blursAt(frame) { return this.screen ? this.screen.blurs.filter(b => b.start <= frame && (b.end === null || b.end > frame)) : []; }
 
-  // A scene with blur. Every picture needs the ones before it, so a jump has to draw a few of them first.
+  // The map whose light and filters are on in a frame, or null.
+  mapAt(frame) { return this.scenery && this.mapLight ? this.scenery.map(frame) : null; }
+
+  // A scene with blur or color filters. Every picture needs the ones before it, so a jump has to draw a few of them first.
   smear(width, height) {
     const { gl, overlay, frame } = this, blurs = this.blursAt(frame), mixes = blurs.filter(b => b.kind === "mix");
     overlay.prepare(width, height);
     const view = [this.turn, this.tilt, this.zoom, ...this.center, this.reach, this.sceneCamera, this.alone,
-      this.model, this.effects, this.scenery, this.enemies, this.screen], { last } = overlay;
+      this.model, this.effects, this.scenery, this.enemies, this.screen, this.mapLight], { last } = overlay;
     let first = frame;
     if (last && last.frame < frame && last.frame >= frame - 8 && last.view.every((v, n) => v === view[n])) first = last.frame + 1;
     else {
@@ -940,15 +1062,17 @@ class Viewer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, overlay.raw);
       this.drawScene(width, height, false, true);
       overlay.copy(overlay.raw, overlay.now.frame);
-      const on = this.blursAt(k);
+      const on = this.blursAt(k), map = this.mapAt(k);
+      if (map && map.filters.some(f => f.kind === "fog")) overlay.copy(overlay.raw, overlay.deep.frame, gl.DEPTH_BUFFER_BIT);
+      if (map) for (const change of map.filters) overlay.filter(change, this.sight);
       for (const [blur, { texture, frame: buffer }] of overlay.trails) if (!on.includes(blur)) {
         gl.deleteTexture(texture); gl.deleteFramebuffer(buffer);
         overlay.trails.delete(blur);
       }
-      for (const blur of on) if (blur.kind === "mix") overlay.mix(blur, k);
+      for (const blur of on) if (blur.kind === "mix") overlay.mix(blur, k); else if (blur.kind in FILTERS) overlay.filter(blur);
     }
     overlay.last = { frame, view };
-    if (blurs.length > mixes.length) overlay.soften();
+    if (blurs.some(b => b.kind === "soft")) overlay.soften();
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     overlay.quad(overlay.now.texture, FULL, {});
     this.drawNumbers(width, height);
@@ -981,7 +1105,10 @@ class Viewer {
     const w = width || Math.round(canvas.clientWidth * ratio), h = height || Math.round(canvas.clientHeight * ratio);
     if (!w || !h) return;
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    if (!width && this.model && this.blursAt(this.frame).length) return this.smear(w, h);
+    if (!width && this.model) {
+      const map = this.mapAt(this.frame);
+      if (this.blursAt(this.frame).length || (map && map.filters.length)) return this.smear(w, h);
+    }
     if (this.flat && !width) this.flat.forget();
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.drawScene(w, h, Boolean(width), false);
@@ -1035,9 +1162,9 @@ class Viewer {
     this.inShot = this.camera && this.sceneCamera && !this.alone ? this.sees(whole) : true;
     gl.useProgram(this.program);
     gl.uniformMatrix4fv(this.at.camera, false, whole);
-    // The light stays at the viewer's upper left.
-    const light = [-.4, .5, .77];
-    const sun = [0, 1, 2].map(i => rotate[i * 4] * light[0] + rotate[i * 4 + 1] * light[1] + rotate[i * 4 + 2] * light[2]);
+    // The light stays at the viewer's upper left, or comes from the sun of the map.
+    const light = [-.4, .5, .77], map = alone ? null : this.mapAt(this.frame), lit = map && scenery.lighting(map);
+    const sun = lit && lit.suns.length ? lit.suns[0] : [0, 1, 2].map(i => rotate[i * 4] * light[0] + rotate[i * 4 + 1] * light[1] + rotate[i * 4 + 2] * light[2]);
     gl.uniform3f(this.at.light, ...sun);
     const line = Math.min(half, this.reach * .5) * .006;
     if (!this.alone) this.figure.draw(line);
@@ -1045,13 +1172,15 @@ class Viewer {
     gl.cullFace(gl.BACK);
     if (effects || scenery) {
       const eye = [0, 1, 2].map(k => -(view[k * 4] * view[12] + view[k * 4 + 1] * view[13] + view[k * 4 + 2] * view[14]));
-      const lists = scenery ? scenery.lists(this.frame, eye) : [];
+      const lists = scenery ? scenery.lists(this.frame, eye, lit) : [];
       if (effects) lists.push(effects.list(this.frame, eye));
       for (const see of [false, true]) for (const list of lists)
-        if ((see ? list.clear : list.solid).length) list.model.draw(list, see, whole, sun, line);
+        if ((see ? list.clear : list.solid).length) list.model.draw(list, see, whole, sun, line, list.map);
       gl.cullFace(gl.BACK);
     }
     this.whole = whole; this.near = near;
+    const eyeHeight = -(view[4] * view[12] + view[5] * view[13] + view[6] * view[14]);
+    this.sight = { near, far, heights: [eyeHeight, rotate[4] * w / (lens * h), rotate[5] / lens, -rotate[6]] };
   }
 
   drawNumbers(w, h) {

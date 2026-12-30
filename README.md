@@ -8,7 +8,8 @@ A new character starts as a copy of one that is already in the game. You choose:
 - the look, with a live 3D preview: any color of the skin, hair, face and outfit, and the size
 - animations in the preview: idle, walk, attacks and more, with a timeline
 - the scenes of your character's special skills, with their effects, props, ground, sky, sounds,
-  voices, enemies, damage numbers, fades, shakes and blur, seen through the camera of the game or your own
+  voices, enemies, damage numbers, fades, shakes, blur and color filters, and with the light and fog of
+  the map, seen through the camera of the game or your own
 - body, hair and face from any other character (experimental)
 - the voice, from any other character or none, with lines to try
 - Hell Mode: any Infernal Treasure in the game, or none (see below)
@@ -37,8 +38,7 @@ A new character starts as a copy of one that is already in the game. You choose:
 - Swapped hair moves stiffly with the head. Expressions that the new face does not have do nothing.
 - Animations play without weapons, effects, camera moves and any physics the game adds. A move that looks
   right here still has to be checked in the game.
-- Skill scenes are close to the game, not the same: color filters and
-  the light and fog of the map are missing, and so are a few shakes. Cliffs show one texture from top to bottom, and
+- Skill scenes are close to the game, not the same: glow, the shadows of the ground and a few shakes are missing. Cliffs show one texture from top to bottom, and
   some simple shapes on maps are left out. The page says what it could not find or show. Effects need a
   browser that can show the game's textures; Chrome, Edge and Firefox on a PC can.
 - The damage number is an example that you type in, because the real damage depends on the battle. Most skills
@@ -46,6 +46,9 @@ A new character starts as a copy of one that is already in the game. You choose:
   time are those of the game, the letters and their size are not.
 - Blur that a skill's script asks for is copied from how the game draws it. The even (Gaussian) blur has a
   guessed strength.
+- The light of a map uses the colors, directions and places of its lights from the game. How bright they make the
+  ground is a guess, and characters keep their own colors. Fog and color correction use the formulas of the game.
+  Of the filters that a script can turn on, sepia and negative are shown. The tone of sepia is a guess.
 - Sounds come from the skill's script. When the game picks a line at random, so does the preview. Echo and other sound effects are missing.
 - Pictures taken from the 3D view never include effects, ground, sky, enemies or fades, so that their background stays clear.
 - The enemies in a scene are all the same character, which you can choose. They stand until the scene hits them.
