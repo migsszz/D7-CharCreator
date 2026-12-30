@@ -271,6 +271,8 @@ class Source:
                 if some:
                     self.pieces.append((draw, mesh, part, material, some))
 
+    small = SMALL
+
     def _find_bits(self):
         """bits: (name, part, triangles) of every loose piece. owners: per entry of pieces, the bit of every triangle.
 
@@ -318,16 +320,15 @@ class Source:
         if len(self.bits) >= NOBODY:
             raise AssetError("this model has a layout the tool does not know")
 
-    @staticmethod
-    def _small(spots, sizes, members):
+    def _small(self, spots, sizes, members):
         """{small piece: the larger piece next to it}"""
-        large = [a for a in sizes if sizes[a] > SMALL]
+        large = [a for a in sizes if sizes[a] > self.small]
         if not large:
             return {}
         some = {a: [struct.unpack_from("<3f", spots, v * 12) for v in sorted(members[a])[::3]] for a in large}
         out = {}
         for a in sizes:
-            if sizes[a] <= SMALL:
+            if sizes[a] <= self.small:
                 points = [struct.unpack_from("<3f", spots, v * 12) for v in members[a]]
                 middle = [sum(p[k] for p in points) / len(points) for k in range(3)]
                 out[a] = min(large, key=lambda b: min(_near(middle, p) for p in some[b]))
@@ -478,11 +479,16 @@ class _Builder:
         used = sorted(set().union(*pieces))
         place = {v: self.count + n for n, v in enumerate(used)}
         for stream, data, size in zip(self.streams, mesh.streams, KINDS[FULL_KIND]):
-            if not data:
+            if not data and hasattr(model, "place_on"):
+                stream += self._usual() * len(used)
+            elif not data:
                 stream += b"\xff" * (size * len(used))  # a model without vertex colors: white
             else:
                 stream += b"".join([data[v * size:v * size + size] for v in used])
-        if isinstance(source, Added):
+        if hasattr(model, "place_on"):  # imported
+            model.place_on(self.target, used, self.streams, self.count)
+            self._follow(len(used), source.item["joint"])
+        elif isinstance(source, Added):
             self._fit(model, len(used), source.item["joint"])
         else:
             self._add_shapes(model, mesh, place, self._move(model, len(used)) if foreign else None)
@@ -492,6 +498,22 @@ class _Builder:
             self.indices.extend([place[v] for v in piece])
         self.count += len(used)
         return out
+
+    def _usual(self):
+        """The vertex color most of the body has."""
+        count = {}
+        for mesh in self.target.meshes:
+            for k in range(0, len(mesh.streams[1]), 4):
+                color = mesh.streams[1][k:k + 4]
+                count[color] = count.get(color, 0) + 1
+        return max(count, key=count.get) if count else b"\xff" * 4
+
+    def _follow(self, amount, joint):
+        """Hang the last vertices on one joint, if it is there."""
+        if joint in self.target.joints:
+            start = self.count
+            self.streams[4][start * 8:] = struct.pack("<4e", 1, 0, 0, 0) * amount
+            self.streams[5][start * 4:] = bytes((self.target.joints[joint][0], 0, 0, 0)) * amount
 
     def _move(self, model, amount):
         """Move the last vertices from the other head to ours and rename their bones."""
@@ -547,9 +569,7 @@ class _Builder:
             x, y, z = struct.unpack_from("<3f", normals, v * 12)
             struct.pack_into("<3f", normals, v * 12, *_unit([x * m[k] + y * m[4 + k] + z * m[8 + k] for k in range(3)]))
         self.streams[5][start * 4:] = self.streams[5][start * 4:].translate(bones)
-        if follow in target.joints:
-            self.streams[4][start * 8:] = struct.pack("<4e", 1, 0, 0, 0) * amount
-            self.streams[5][start * 4:] = bytes((target.joints[follow][0], 0, 0, 0)) * amount
+        self._follow(amount, follow)
 
     def middle(self, first):
         """The middle of the vertices from first on."""
@@ -589,13 +609,14 @@ class _Builder:
 class Look:
     """What a character looks like: body, hair and face, each from a Source, and added pieces.
 
-    hidden: {part number: names of pieces}. added: [(item, Source)].
+    hidden: {part number: names of pieces}. added: [(item, Source)]. bare: hide body, hair and face.
     textures: file name -> (source, name in source). names: part number -> name of the part.
     bits: (name of the part, name of the piece, triangles). owners: per mesh, the bit of every triangle.
     spans: (item, mesh number, first vertex, vertices, middle before the item was adjusted).
     """
 
-    def __init__(self, body, hair, face, hidden=None, added=()):
+    def __init__(self, body, hair, face, hidden=None, added=(), bare=False):
+        self.bare = bare
         try:
             self._combine(body, hair, face, hidden or {}, added)
         except DAMAGE:
@@ -618,6 +639,8 @@ class Look:
 
         hidden = {part: {n for n, b in enumerate(self.sources[part].bits) if b[0] in names and b[1] == part}
                   for part, names in hidden.items()}
+        if self.bare:
+            hidden = {part: range(len(self.sources[part].bits)) for part in (BODY, HAIR, FACE)}
         self.changed = hair is not body or face is not body or bool(added) or any(hidden.values())
         if not self.changed:
             self.model = body.model
@@ -648,11 +671,15 @@ class Look:
         model.indices, model.mesh_draws = [], []
         shapes = target.shaped_names()
         materials = {}
+        plain = target.materials[max(body.pieces, key=lambda p: (p[2] == BODY, len(p[4])))[3]]  # for imported pieces
 
         def material(source, number, part):
             key = (id(source), number)
             if key not in materials:  # added pieces are sources of their own
-                record = dict(source.model.materials[number])
+                imported = hasattr(source.model, "place_on")
+                record = dict(plain if imported else source.model.materials[number])
+                if imported:
+                    record["name"] = b"M_d7cc_%s_%d" % (self.names[part].encode(), number)
                 name = source.model.texture_of(number)
                 if name:
                     new = name if source is body else "d7cc_%s_%s" % (self.names[part], name)
@@ -740,7 +767,7 @@ class Look:
         """The colors to offer. Skin is one swatch although every part has some."""
         out = []
         for part, source in self.sources.items():
-            if not source.has(part):
+            if not source.has(part) or self.bare and part < len(PARTS):
                 continue
             for group, color in enumerate(source.groups[part]):
                 out.append({"part": self.names[part], "group": group, "color": hex_color(color),

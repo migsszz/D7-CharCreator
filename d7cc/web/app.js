@@ -62,6 +62,7 @@ async function home() {
   document.getElementById("change").hidden = document.getElementById("reload").hidden = !state.game;
   if (!state.game) return folderView(state.found);
   data = await api("/api/data");
+  await refreshImports();
   homeView();
 }
 
@@ -157,7 +158,7 @@ function lookSection(id, spec, colors, touch) {
   const note = el("p", { className: "stage-note" }, "Loading the model...");
   const swatches = el("div", {}), parts = el("div", {});
   let model = null, asked = 0, frame = 0;
-  const nameOf = id => { const b = data.bases.find(x => x.id === id); return b ? b.name : `ID ${id}`; };
+  const nameOf = id => { if (isImport(id)) return (importOf(id) || { name: "a deleted model" }).name; const b = data.bases.find(x => x.id === id); return b ? b.name : `ID ${id}`; };
 
   const paint = () => {
     cancelAnimationFrame(frame);
@@ -569,6 +570,11 @@ function lookSection(id, spec, colors, touch) {
     const free = [1, 2, 3, 4, 5, 6, 7, 8].find(n => !look.added.some(item => item.id === n));
     if (!free) { say("A character can have 8 groups of added pieces. Remove one first.", true); return null; }
     const item = { id: free, from, pieces: names, joint: "", place: [0, 0, 0], turn: [0, 0, 0], size: [100, 100, 100] };
+    if (isImport(from)) {
+      item.set = 0;
+      // One without a skeleton is mostly a shoulder guard or a hat, not as large as a person.
+      if (!look.bare && !importOf(from).joints.length) { item.joint = "Chest_M"; item.size = [30, 30, 30]; }
+    }
     for (const key of paints.keys()) if (key.endsWith(`/add${free}`)) paints.delete(key);  // of an older group with this number
     delete look.colors[`add${free}`];
     look.added.push(item);
@@ -584,6 +590,7 @@ function lookSection(id, spec, colors, touch) {
   });
   const dropItem = (item, back = true) => {
     look.added = look.added.filter(i => i !== item);
+    if (!look.added.length) look.bare = false;  // nobody can be invisible
     delete look.colors[`add${item.id}`];
     // Pieces that were moved on the character go back to their place.
     if (back) for (const name of item.pieces) {
@@ -635,7 +642,9 @@ function lookSection(id, spec, colors, touch) {
       } }), " Click the character to choose its pieces"),
       ...(picking ? [el("div", { className: "row tools" }, el("span", { className: "soft" }, amount ? `${plural(amount)} chosen` : "Nothing chosen"),
         button("Hide", hideChosen, !amount), button("Move or resize", loosen, !amount), button("Choose none", async () => { chosen.clear(); mark(); }, !amount))] : []),
-      ...(hidden.length ? [el("div", { className: "row tools" }, el("span", { className: "soft" }, `${plural(hidden.length)} hidden`),
+      ...(look.added.length ? [el("label", { className: "choice" }, el("input", { type: "checkbox", checked: look.bare, onchange: act(() => change3d(() => { look.bare = !look.bare; })) }),
+        " Hide everything of the game's character, and show only what was added")] : []),
+      ...(hidden.length && !look.bare ? [el("div", { className: "row tools" }, el("span", { className: "soft" }, `${plural(hidden.length)} hidden`),
         button("Show all again", () => change3d(() => {
           for (const [part, name] of hidden) {
             look.hidden[part] = look.hidden[part].filter(n => n !== name);
@@ -675,11 +684,14 @@ function lookSection(id, spec, colors, touch) {
   const itemBox = item => {
     const joint = el("select", { onchange: () => change3d(() => { item.joint = joint.value; }) },
       ...JOINT_NAMES.map(([value, name]) => el("option", { value, selected: value === item.joint }, name)));
+    const made = importOf(item.from), colors = made && made.sets && made.sets.length > 1 ? el("select", { onchange: () => change3d(() => { item.set = Number(colors.value); }) },
+      ...made.sets.map((name, n) => el("option", { value: n, selected: n === item.set }, name))) : null;
     const box = el("details", { open: open === item.id, ontoggle: () => { if (box.open) open = item.id; else if (open === item.id) open = null; } },
       el("summary", {}, `${plural(item.pieces.length)} from ${nameOf(item.from)}`),
       sliders(item, "place", "Move", ["Left, right", "Up, down", "Back, front"], -100, 100, "hundredths, a character is about 140 tall"),
       sliders(item, "turn", "Turn", ["Nod", "Spin", "Tilt"], -180, 180, "degrees"),
       sliders(item, "size", "Size", ["Width", "Height", "Depth"], 5, 400, "%"),
+      colors ? el("label", { className: "field" }, "Colors", colors) : null,
       el("label", { className: "field" }, "Moves with", joint),
       el("div", { className: "row tools" },
         el("button", { type: "button", className: "quiet", onclick: () => { Object.assign(item, { place: [0, 0, 0], turn: [0, 0, 0], size: [100, 100, 100] }); moved(); drawPieces(); } }, "Put back"),
@@ -687,6 +699,7 @@ function lookSection(id, spec, colors, touch) {
           const copy = newItem(item.from, item.pieces.slice());
           if (!copy) return false;
           Object.assign(copy, { place: item.place.slice(), turn: item.turn.slice(), size: item.size.slice(), joint: item.joint });
+          if (made) copy.set = item.set;
           if (look.colors[`add${item.id}`]) look.colors[`add${copy.id}`] = { ...look.colors[`add${item.id}`] };
           for (const t of model.textures.filter(t => t.part === `add${item.id}` && paints.has(originOf(t))))
             paints.set(`${item.from}/${t.file}/add${copy.id}`, paints.get(originOf(t)));
@@ -710,16 +723,18 @@ function lookSection(id, spec, colors, touch) {
     donorNote.textContent = taken.size ? `${plural(taken.size)} of ${nameOf(donorId)} chosen` : `Click the pieces of ${nameOf(donorId)} that you want.`;
     addButton.disabled = !taken.size;
   };
-  const showDonor = async b => {
+  // made: an imported model instead of a character
+  const showDonor = async (b, made = null) => {
     const turn = ++donorTurn;
     donorNote.textContent = `Loading ${b.name}...`;
     let fresh;
-    try { fresh = await api("/api/preview", { spec: { base: b.id, color: b.color, look: {} } }); }
+    try { fresh = await api("/api/preview", { spec: made ? { base: spec.base, color: spec.color, look: { body: look.body, bare: true,
+      added: [{ id: 1, from: made.ref, pieces: made.pieces.concat(made.clear) }] } } : { base: b.id, color: b.color, look: {} } }); }
     catch (error) { if (turn === donorTurn) donorNote.textContent = error.message; return; }
     if (turn !== donorTurn || !donorCanvas.isConnected) return;
     donorBox.hidden = addButton.hidden = false;
     if (!donor) donor = new Viewer(donorCanvas);
-    donorId = b.id; donorModel = fresh; taken.clear();
+    donorId = made ? made.ref : b.id; donorModel = fresh; taken.clear();
     donor.setModel(fresh, false);
     donor.setColors({});
     donor.onpick = n => {
@@ -738,7 +753,22 @@ function lookSection(id, spec, colors, touch) {
   }) }, "Add these pieces");
   const donorPicker = picker(() => data.bases.filter(b => b.tier === 0 && b.monster !== null), "Search by name, title or ID",
     b => [el("strong", {}, b.name), " ", el("span", { className: "soft" }, `${b.title} · ID ${b.id}`)], b => showDonor(b), null, b => b.id === donorId);
-  pieces.replaceChildren(tools, addedList, el("details", {}, el("summary", {}, "Add pieces from someone else"), donorPicker.node, donorNote, donorBox, addButton));
+  const donorArea = el("details", {}, el("summary", {}, "Add pieces from someone else"), donorPicker.node, donorNote, donorBox, addButton);
+  pieces.replaceChildren(tools, addedList, donorArea);
+
+  // ---- imported models
+  const models = importPanel({
+    use: async made => { if (await change3d(() => {
+      // Another whole model makes room.
+      for (const item of look.added.filter(i => isImport(i.from) && importOf(i.from) && importOf(i.from).pieces.every(p => i.pieces.includes(p)))) dropItem(item);
+      look.bare = true;
+      const item = newItem(made.ref, made.pieces.slice());
+      if (!item) return false;
+      open = item.id;
+    })) viewer.look("body"); },
+    pick: async made => { donorArea.open = true; await showDonor(made, made); donorArea.scrollIntoView({ block: "nearest" }); },
+    changed: async made => { drawPieces(); if (look.added.some(item => item.from === made.ref)) await load(true); },
+  });
 
   // ---- textures
   const fileName = t => t.name.replace(/\.nltx$/i, "");
@@ -765,6 +795,7 @@ function lookSection(id, spec, colors, touch) {
   };
   const drawTextures = () => {
     textureList.replaceChildren(...model.textures.map((t, n) => {
+      if (look.bare && !itemOf(t.part)) return "";
       const file = el("input", { type: "file", accept: "image/png,image/webp,image/jpeg", hidden: true, "aria-label": `Painted picture for ${fileName(t)}`, onchange: act(async () => {
         const [picked] = file.files;
         file.value = "";
@@ -801,6 +832,8 @@ function lookSection(id, spec, colors, touch) {
         el("p", { className: "soft" }, "A new body brings its own moves and size, and keeps your head, stats, skills and voice. Swapped hair moves stiffly with the head. Play a few moves to check the fit."), parts),
       el("div", { className: "group" }, el("h4", {}, "Pieces (experimental)"),
         el("p", { className: "soft" }, "Models are made of loose pieces, like shoulder guards, collars or belts. Hide the ones you do not want, move or resize them, or add some from any other character."), pieces),
+      el("div", { className: "group" }, el("h4", {}, "Your own models (experimental)"),
+        el("p", { className: "soft" }, "Import a model from a .dae, .glb or .gltf file, together with its pictures, or all of it in a .zip. It gets the moves of the body you chose above. Models with a skeleton and arms and legs work best."), models.node),
       el("div", { className: "group" }, el("h4", {}, "Your own textures (experimental)"),
         el("p", { className: "soft" }, "Save a texture as a picture, paint on it in any image editor and load it again. Choose your colors first. See-through places keep the original. The layout shows which place belongs to which part of the model."), textureList))));
   return { node, load, drawSkills, sounds,

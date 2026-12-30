@@ -3,19 +3,22 @@ import base64
 import copy
 import json
 import os
+import posixpath
 import re
+import secrets
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
 
-from . import effects, looks, motion, scenery, sound, stage, tables, texture
+from . import effects, importer, imports, looks, motion, scenery, sound, stage, tables, texture
 from .archive import AssetError, Assets, pack, unpack
 from .tables import LANGS
 
 MOD = "d7cc_characters"          # our own mod folder, nothing else is written in mods/
 MANIFEST = "d7cc.json"
 BACKUPS = "d7cc_backups"
+IMPORTS = "d7cc_imports"
 TABLE_DIR = Path("mods/_generated/data/database")
 ENABLED = Path("mods/_loader/enabled_mods.txt")
 INI = Path("mkplugins/overlord_edition.ini")
@@ -83,7 +86,7 @@ BODY_FIELDS = ("width", "height", "cellSize", "cellType", "hitRadius", "activate
 
 # What characters from older versions may not have yet.
 BLANK = {"look": {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {},
-                  "hidden": {}, "added": [], "paint": []}, "portrait": False, "cutin": False,
+                  "hidden": {}, "added": [], "paint": [], "bare": False}, "portrait": False, "cutin": False,
          "voice": "own", "treasure": "own"}
 # What a voice can be tried with: label, kinds of lines
 VOICE_LINES = (("Attack", ("ATTACK1", "ATTACK2", "POW_ATTACK")), ("Skill", ("ATTACK_DECLARE", "FINISH_BLOW")),
@@ -295,10 +298,16 @@ def _bits(names):
     return sorted(set(names))
 
 
+def _import_id(ref):
+    """The number of an imported model, or None."""
+    found = re.fullmatch(r"import(\d{1,6})", ref) if isinstance(ref, str) else None
+    return int(found[1]) if found else None
+
+
 def _look(look):
     """Whether a look needs a model of its own."""
     return bool(look["body"] != "own" or look["hair"] != "own" or look["face"] != "own" or look["colors"] or look["size"] != 100
-                or look["hidden"] or look["added"] or look["paint"])
+                or look["hidden"] or look["added"] or look["paint"] or look["bare"])
 
 
 def _talk_id(ident):
@@ -332,6 +341,8 @@ class Game:
         self.assets = Assets(self.folder, self._mods(), skip=(MOD,))
         self.sources = OrderedDict()
         self.scenes = None
+        self.library = imports.Library(self.folder / IMPORTS, write_atomic)
+        self.pending = None  # an imported model whose pictures are not ready
         self.sounds = self.voices = self.treasures = None
 
     def _mods(self):
@@ -575,7 +586,7 @@ class Game:
         look = look if isinstance(look, dict) else {}
         out = {"body": look.get("body", "own"), "hair": look.get("hair", "own"), "face": look.get("face", "own"),
                "size": number(look.get("size", 100), "Size", 25, 400), "colors": {},
-               "hidden": {}, "added": [], "paint": []}
+               "hidden": {}, "added": [], "paint": [], "bare": look.get("bare") is True}
         for part in looks.PARTS:
             value = out[part]
             if value == "own":
@@ -595,6 +606,7 @@ class Game:
                 if names:
                     out["hidden"][part] = _bits(names)
             out["added"] = self._check_added(look.get("added", []), problems, number)
+            out["bare"] = out["bare"] and bool(out["added"])  # nobody can be invisible
             paint = look.get("paint", [])
             if not isinstance(paint, list) or len(paint) > 40 or not all(isinstance(n, str) for n in paint):
                 raise ValueError
@@ -637,6 +649,14 @@ class Game:
                 if not isinstance(values, list) or len(values) != 3:
                     raise ValueError
                 made[key] = [number(v, "%s of an added piece" % title, low, high) for v in values]
+            ident = _import_id(made["from"])
+            if ident:
+                made["set"] = number(item.get("set", 0), "Colors of an imported model", 0, imports.MAX_SETS)
+                if ident not in self.library.ids():
+                    problems.append("An imported model of this character was removed. Import it again and add it anew.")
+                    continue
+                out.append(made)
+                continue
             try:
                 self._base(made["from"] if type(made["from"]) is int else None)
             except CreatorError:
@@ -663,17 +683,109 @@ class Game:
             self.sources.move_to_end(key)
             return self.sources[key]
 
+    # ---- imported models
+
+    def _import(self, ident, number):
+        key = ("import", ident, number)
+        with self.lock:
+            if key not in self.sources:
+                self.sources[key] = self.library.source(ident, number)
+                while len(self.sources) > 12:
+                    self.sources.popitem(last=False)
+            self.sources.move_to_end(key)
+            return self.sources[key]
+
+    def _forget(self, ident):
+        for key in [k for k in self.sources if k[:2] == ("import", ident)]:
+            del self.sources[key]
+
+    def imports(self):
+        return {"imports": self.library.list(), "fingers": imports.FINGERS}
+
+    def import_read(self, files, model=None):
+        """Read uploaded files. The page turns the pictures into textures, then calls import_save."""
+        if not isinstance(files, list) or not files:
+            raise CreatorError("Choose a model first.")
+        try:
+            given = [(f["name"][:300], base64.b64decode(f["data"], validate=True)) for f in files[:2000]]
+        except (TypeError, ValueError, KeyError):
+            raise CreatorError("The files could not be read.") from None
+        found = importer.unpack_files(given)
+        names = importer.model_names(found)
+        if not names:
+            raise CreatorError("There is no .dae, .glb or .gltf model in these files.")
+        if model not in names:
+            if len(names) > 1:
+                return {"choose": names[:200]}
+            model = names[0]
+        made = importer.read(found, model)
+        parts = imports.slots(made)
+        with self.lock:
+            self.pending = {"key": secrets.token_hex(8), "made": made, "slots": parts}
+        encode = lambda some: {name: base64.b64encode(data).decode("ascii") for name, data in some.items()}
+        return {"key": self.pending["key"], "name": posixpath.splitext(posixpath.basename(model))[0][:60],
+                "slots": [{k: v for k, v in s.items() if k != "triangles"} for s in parts], "pictures": encode(made["pictures"]),
+                "sets": [{"name": s["name"], "pictures": encode(s["pictures"])} for s in made["sets"]]}
+
+    @staticmethod
+    def _import_name(name):
+        name = " ".join(name.split())[:60] if isinstance(name, str) else ""
+        if not name or any(ord(c) < 32 for c in name):
+            raise CreatorError("Give the imported model a name.")
+        return name
+
+    def import_save(self, key, name, sets):
+        with self.lock:
+            pending = self.pending
+            if not pending or pending["key"] != key:
+                raise CreatorError("Choose the model again.")
+            name, made = self._import_name(name), []
+            try:
+                for one in sets[:imports.MAX_SETS]:
+                    textures = [(t["width"], t["height"], t["mips"], base64.b64decode(t["data"], validate=True), t["clear"] is True)
+                                for t in one["textures"]]
+                    if len(textures) != len(pending["slots"]) or not all(
+                            type(v) is int and v in imports.SIDES for t in textures for v in t[:2]) or not all(
+                            type(t[2]) is int and 1 <= t[2] <= 14 for t in textures):
+                        raise ValueError
+                    made.append((str(one["name"])[:40], textures))
+                if not made:
+                    raise ValueError
+            except (TypeError, ValueError, KeyError):
+                raise CreatorError("The pictures of this model could not be read.") from None
+            ident = self.library.add(name, pending["made"], pending["slots"], made)
+            self.pending = None
+            return {"id": ident}
+
+    def import_change(self, ident, name, joints, facing):
+        with self.lock:
+            self.library.change(ident if type(ident) is int else 0, self._import_name(name), joints, facing)
+            self._forget(ident)
+        return {}
+
+    def import_remove(self, ident):
+        with self.lock:
+            ident = ident if type(ident) is int else 0
+            users = [e["spec"]["name"] for e in self.manifest().values()
+                     if any(_import_id(item["from"]) == ident for item in e["spec"]["look"]["added"])]
+            if users:
+                raise CreatorError("This model is still used by %s." % ", ".join(users))
+            self.library.remove(ident)
+            self._forget(ident)
+        return {}
+
     def look(self, base, color, look):
         """Combine a model. Raises CreatorError if that cannot be done."""
         hair, face = look["hair"], look["face"]
         own = self._body(base, look)["ID"]
         body = self._source(own, color)
+        part = lambda item: self._import(_import_id(item["from"]), item["set"]) if _import_id(item["from"]) else other(item["from"])
         other = lambda who: body if who == own else self._source(who, self._base(who)["colorID"])
         try:
             return looks.Look(body, body if hair == "own" else other(hair),
                               body if face == "own" else other(face),
                               {looks.PARTS.index(part): set(names) for part, names in look["hidden"].items()},
-                              [(item, other(item["from"])) for item in look["added"]])
+                              [(item, part(item)) for item in look["added"]], look["bare"])
         except AssetError as error:
             raise CreatorError(str(error)) from None
 

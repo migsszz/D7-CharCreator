@@ -160,3 +160,24 @@ function drawLayout(model, number, width, height) {
   }
   return canvas;
 }
+
+// A new texture from RGBA pixels, with all its smaller sizes.
+function makeTexture(width, height, pixels) {
+  const mips = Math.log2(Math.max(width, height)) + 1, sizes = levelSizes(width, height, mips);
+  const data = new Uint8Array(sizes.reduce((sum, s) => sum + s.size, 0)), words = new DataView(data.buffer), px = new Float32Array(48);
+  let now = pixels, at = 0;
+  sizes.forEach(({ w, h, size }, level) => {
+    if (level) now = halve(now, sizes[level - 1].w, sizes[level - 1].h);
+    let spot = at;
+    for (let y = 0; y < h; y += 4) for (let x = 0; x < w; x += 4, spot += 8) {
+      for (let p = 0; p < 16; p++) {
+        const i = (Math.min(h - 1, y + (p >> 2)) * w + Math.min(w - 1, x + (p & 3))) * 4;
+        px[p * 3] = now[i]; px[p * 3 + 1] = now[i + 1]; px[p * 3 + 2] = now[i + 2];
+      }
+      const [c0, c1, bits] = encodeBlock(px);
+      words.setUint16(spot, c0, true); words.setUint16(spot + 2, c1, true); words.setUint32(spot + 4, bits, true);
+    }
+    at += size;
+  });
+  return { width, height, mips, data };
+}

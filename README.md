@@ -14,6 +14,7 @@ A new character starts as a copy of one that is already in the game. You choose:
 - single pieces, such as shoulder armor, collars or belts: hide them, move, turn and resize them, or add
   some from any other character (experimental)
 - your own textures: save them as pictures, paint on them and load them again (experimental)
+- your own models from `.dae`, `.glb` or `.gltf` files, as the whole character or as single pieces (experimental)
 - the voice, from any other character or none, with lines to try
 - Hell Mode: any Infernal Treasure in the game, or none (see below)
 - your own portrait and cut-in, from a picture file or straight from the 3D view, in any pose
@@ -49,6 +50,31 @@ A new character starts as a copy of one that is already in the game. You choose:
 - The game's texture format holds few colors per 4 × 4 pixels, so very fine details get a little rougher.
 - Painted textures are kept in `mods/d7cc_characters`. Keep your own pictures as well.
 
+## Import a model
+
+1. Choose who the character is based on. The model gets the moves, skills and size of that character's body.
+2. Under **Look > Your own models**, choose **Import a model** and pick the model file and all its pictures
+   together, or one `.zip` with everything.
+3. **Use as whole character** replaces the game's model. **Choose pieces** adds only some of it, for example a braid
+   or a shoulder guard. Pieces can be moved, turned, resized and hung on any joint.
+4. Watch some moves in the preview. If an arm or leg goes the wrong way, open **Name and joints** and correct which joint is
+   which, or where the model looks.
+
+From Blender, use **File > Export > glTF 2.0** with the format **glTF Binary (.glb)**, and leave the compression off.
+
+- A model with a skeleton of two arms and two legs works best. Names from Mixamo, Rigify, Unreal and VRM are
+  known, others are guessed from the shape. The arms may point straight to the sides.
+- The proportions of arms, legs and body change to those of the game's character, because the moves need it.
+  Try another body if it looks odd.
+- A model without a skeleton moves as one stiff piece. That is right for armor and other hard things.
+- There is no expression, no moving mouth, and no swinging hair or cloth in an imported model.
+- See-through parts such as flames are left out, because the game shows characters without them.
+- Pictures become 8 to 2048 pixels wide and high. Those of 256 or less are enlarged with sharp pixels.
+- Folders next to the pictures with other versions of them, such as `Red/skin.png`, become color sets to choose from. A
+  texture you painted yourself stays the same in all of them.
+- At most 120,000 points. The game's own characters have about 40,000 to 50,000.
+- Only share models that you made or may share.
+
 ## Good to know about looks
 
 - Very similar colors share one swatch, so changing pale skin can also change a cream cape. A strong
@@ -81,7 +107,7 @@ A new character starts as a copy of one that is already in the game. You choose:
 - A scene made for another character only moves the joints that both have.
 - Hand poses for holding weapons are not in the list of moves.
 - A character with a changed look has one color set. "Change Colors" in the game has nothing to offer.
-- New models cannot be made from scratch or imported. You can combine and paint what is in the game.
+- Models are not made here. Make them in a program like Blender and import them, or combine and paint what is in the game.
 
 ## Use it
 
@@ -103,6 +129,7 @@ shows a warning. Open it and save it again to fix that.
 | File in the game folder | Change |
 | --- | --- |
 | `mods/d7cc_characters/` | Everything about your characters. No other mod folder is changed. |
+| `d7cc_imports/` | The models you imported. Characters that use one need it when you change them, but not in the game. |
 | `mods/_loader/enabled_mods.txt` | Adds `d7cc_characters`, if the file exists. |
 | `mkplugins/overlord_edition.ini` | Adds a line per character under `[Recruit]`, and under `[PortraitAtlas]` and `[PaletteMenu]` if it has its own look or pictures. |
 | `d7cc_backups/` | A dated copy of those two files from before each change. |
@@ -129,6 +156,7 @@ Python standard library only.
 - `d7cc/stage.py` notes what a script plays, shows and does to the camera, and when
 - `d7cc/scenery.py` reads battle maps and skies, `d7cc/sound.py` reads sounds
 - `d7cc/looks.py` splits models into parts, finds their colors and combines them
+- `d7cc/importer.py` reads models made elsewhere, `d7cc/imports.py` fits them to a body of the game and keeps them
 - `d7cc/server.py` and `d7cc/web/` are the local page
 
 The tests use made-up data. Do not commit files from the game, a mod or a save.

@@ -90,3 +90,4 @@ input[type=range] { padding: 0; }
 .stage-box.donor { height: 360px; margin: 8px 0; }
 .stage-box[hidden] { display: none; }
 @media (min-width: 761px) { .look > div:first-child { position: sticky; top: 12px; align-self: start; } }
+.match { margin: 8px 0; padding: 10px; border: 1px solid var(--line, #ddd); border-radius: 6px; }

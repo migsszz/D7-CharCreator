@@ -167,7 +167,7 @@ class Looks(Case):
 
     def look(self, **changes):
         return {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {},
-                "hidden": {}, "added": [], "paint": [], **changes}
+                "hidden": {}, "added": [], "paint": [], "bare": False, **changes}
 
     def pictures(self):
         make = lambda kind, value: base64.b64encode(bytes([value, 2, 3, 255]) * (g.IMAGES[kind][0] * g.IMAGES[kind][1])).decode()

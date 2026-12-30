@@ -10,9 +10,9 @@ from . import game as g
 from .archive import AssetError
 
 WEB = Path(__file__).parent / "web"
-STATIC = {"/app.js": "text/javascript", "/look.js": "text/javascript", "/sound.js": "text/javascript", "/paint.js": "text/javascript",
+STATIC = {"/app.js": "text/javascript", "/look.js": "text/javascript", "/sound.js": "text/javascript", "/import.js": "text/javascript", "/paint.js": "text/javascript",
           "/style.css": "text/css"}
-MAX_BODY = 64 << 20  # room for the pictures and painted textures
+MAX_BODY = 192 << 20  # room for pictures, painted textures and models
 
 
 class App:
@@ -77,6 +77,8 @@ class App:
                 return self.need().paints(int(query["id"][0]))
             except (KeyError, ValueError):
                 raise g.CreatorError("That character no longer exists.") from None
+        if path == "/api/imports":
+            return self.need().imports()
         if path == "/api/treasures":
             return self.need().treasure_list()
         if path == "/api/voices":
@@ -103,6 +105,14 @@ class App:
             return self.need().texture(body.get("spec"), body.get("name"))
         if path == "/api/preview":
             return self.need().preview(body.get("spec"))
+        if path == "/api/import_read":
+            return self.need().import_read(body.get("files"), body.get("model"))
+        if path == "/api/import_save":
+            return self.need().import_save(body.get("key"), body.get("name"), body.get("sets"))
+        if path == "/api/import_change":
+            return self.need().import_change(body.get("id"), body.get("name"), body.get("map"), body.get("facing"))
+        if path == "/api/import_remove":
+            return self.need().import_remove(body.get("id"))
         if path == "/api/skills":
             return self.need().skills(body.get("spec"), body.get("skills"))
         if path == "/api/move":
