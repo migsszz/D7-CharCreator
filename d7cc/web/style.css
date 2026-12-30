@@ -47,6 +47,7 @@ label.field > input, label.field > select { display: block; margin-top: 3px; col
 .pick button { display: block; width: 100%; text-align: left; border: 0; border-radius: 0; background: none; color: var(--ink); padding: 8px 12px; border-top: 1px solid var(--line); }
 .pick button:first-child { border-top: 0; }
 .pick button:hover, .pick button:focus-visible { background: var(--bg); outline-offset: -2px; }
+.pick .now { background: var(--bg); box-shadow: inset 3px 0 0 var(--accent); }
 .pick p { padding: 10px 12px; margin: 0; }
 .bar { position: fixed; left: 0; right: 0; bottom: 0; background: var(--card); border-top: 1px solid var(--line); padding: 12px 24px; }
 .bar > div { max-width: 1032px; margin: 0 auto; }
@@ -78,4 +79,5 @@ input[type=range] { padding: 0; }
 .choice input[type=range] { width: 110px; vertical-align: middle; }
 .fade { position: absolute; inset: 0; pointer-events: none; }
 .choice details { margin: 4px 0 8px; }
+.choice input[type=number] { width: 11em; padding: 4px 8px; }
 .choice select { width: auto; padding: 4px 8px; }

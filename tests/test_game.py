@@ -44,6 +44,48 @@ class Export(Case):
         self.assertEqual((self.folder / g.ENABLED).read_bytes(), b"# list\r\noverlord_edition\r\nd7cc_characters\r\n")
         self.assertEqual(self.game.characters()[0]["problems"], [])
 
+    def test_hell_mode(self):
+        self.assertEqual(self.game.treasure_list(), [
+            {"id": 1, "name": "Big Axe", "effect": "ATK +100%", "charge": "Hit things", "users": ["Mage"], "skill": "Slash"},
+            {"id": 2, "name": "Treasure 2", "effect": "DEF +50%", "charge": "Hit things", "users": [], "skill": ""}])
+        mod = self.folder / "mods" / g.MOD
+        script = mod / "files" / g.TALK_SCRIPT
+        self.game.save(self.spec())
+        self.assertEqual((self.row("character", 12000)["makaiJingiID"], self.row("character", 12000)["talkID"]), (0, 0))
+        self.assertFalse(script.exists())
+        self.game.save(self.spec(treasure=2))
+        self.game.save(self.spec(1011))  # keeps the one of the Mage
+        rows = [self.row("character", n) for n in (12001, 12002)]
+        self.assertEqual([(r["makaiJingiID"], r["talkID"]) for r in rows], [(2, 145000100), (1, 145000200)])
+        self.assertEqual(sorted(int(p.name.split("_")[0]) for p in (mod / "databases/talk").glob("*")),
+                         [145000100 + n for n in range(1, 14)] + [145000200 + n for n in range(1, 14)])
+        talk = self.row("talk", 145000113)
+        self.assertEqual((talk["commands"][3]["textArg"], talk["commands"][3]["numArg"]), (["d7cc_talk", "release"], [12001] + [0] * 9))
+        self.assertEqual(script.read_bytes().count(b"GameReleaseMakaiJingi(arg.arg1)"), 1)
+        self.assertEqual([c["problems"] for c in self.game.characters()], [[], [], []])
+        self.game.save(self.spec(1011, treasure=0), 12002)
+        self.assertEqual(self.row("character", 12002)["makaiJingiID"], 0)
+        self.assertTrue(script.exists())
+        self.game.remove(12001)
+        self.assertFalse(script.exists())
+        self.assertEqual(list((mod / "databases/talk").glob("*")), [])
+        for wrong in (3, "1", None, True, -1):
+            with self.assertRaisesRegex(g.CreatorError, "Infernal Treasure"):
+                self.game.save(self.spec(treasure=wrong))
+
+    def test_talk_ids_of_other_mods(self):
+        other = self.folder / "mods/other/databases/talk"
+        other.mkdir(parents=True)
+        (other / "145000005_X.json").write_text("{}")
+        self.assertEqual(self.game.save(self.spec())["id"], 12001)
+
+    def test_hell_mode_without_tables(self):
+        for name in ("makaijingi", "item"):
+            (self.folder / g.TABLE_DIR / (name + ".dat")).unlink()
+        self.assertEqual(self.game.treasure_list(), [])
+        self.game.save(self.spec(1011))
+        self.assertEqual(self.row("character", 12000)["makaiJingiID"], 1)
+
     def test_class_base_becomes_unique(self):
         self.game.save(self.spec(1011))
         row = self.row("character", 12000)

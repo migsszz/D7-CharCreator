@@ -72,6 +72,8 @@ class App:
             except (KeyError, ValueError):
                 raise g.CreatorError("There is no such picture.") from None
             return {"data": base64.b64encode(self.need().image(ident, kind)).decode("ascii")}
+        if path == "/api/treasures":
+            return self.need().treasure_list()
         if path == "/api/voices":
             return self.need().voice_list()
         if path == "/api/sound":

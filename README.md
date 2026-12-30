@@ -8,13 +8,23 @@ A new character starts as a copy of one that is already in the game. You choose:
 - the look, with a live 3D preview: any color of the skin, hair, face and outfit, and the size
 - animations in the preview: idle, walk, attacks and more, with a timeline
 - the scenes of your character's special skills, with their effects, props, ground, sky, sounds,
-  voices, enemies, fades and shakes, seen through the camera of the game or your own
+  voices, enemies, damage numbers, fades, shakes and blur, seen through the camera of the game or your own
 - body, hair and face from any other character (experimental)
 - the voice, from any other character or none, with lines to try
+- Hell Mode: any Infernal Treasure in the game, or none (see below)
 - your own portrait and cut-in, from a picture file or straight from the 3D view, in any pose
 - base stats, aptitudes, masteries, resistances, movement, counter, critical
 - main evility, learned evilities and skills, with the level each is learned at
 - mana cost of the recruit bill and starting level
+
+## Hell Mode
+
+- A character can use Hell Mode if they have an Infernal Treasure. The game keeps it locked until a script
+  releases it, so **talk to your character once in the base** after recruiting them. Their usual lines there are
+  replaced by one about the treasure.
+- A character who already joined you keeps the treasure they have. Set it before you recruit them.
+- The seven heroes' treasures also have a special attack in the game. The creator does not add it.
+- If it stays locked, the game's own bill "Freely Use Infernal Treasures!" can give a treasure to any character.
 
 ## Good to know about looks
 
@@ -27,10 +37,15 @@ A new character starts as a copy of one that is already in the game. You choose:
 - Swapped hair moves stiffly with the head. Expressions that the new face does not have do nothing.
 - Animations play without weapons, effects, camera moves and any physics the game adds. A move that looks
   right here still has to be checked in the game.
-- Skill scenes are close to the game, not the same: damage numbers, blur and color filters, and
+- Skill scenes are close to the game, not the same: color filters and
   the light and fog of the map are missing, and so are a few shakes. Cliffs show one texture from top to bottom, and
   some simple shapes on maps are left out. The page says what it could not find or show. Effects need a
   browser that can show the game's textures; Chrome, Edge and Firefox on a PC can.
+- The damage number is an example that you type in, because the real damage depends on the battle. Most skills
+  show their number only after the scene; here it comes with the first hit. The colors, the bounce and the
+  time are those of the game, the letters and their size are not.
+- Blur that a skill's script asks for is copied from how the game draws it. The even (Gaussian) blur has a
+  guessed strength.
 - Sounds come from the skill's script. When the game picks a line at random, so does the preview. Echo and other sound effects are missing.
 - Pictures taken from the 3D view never include effects, ground, sky, enemies or fades, so that their background stays clear.
 - The enemies in a scene are all the same character, which you can choose. They stand until the scene hits them.

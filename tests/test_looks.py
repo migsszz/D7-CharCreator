@@ -377,7 +377,40 @@ class Looks(Case):
         self.assertEqual(out["camera"], [[0, "place", [0, 2, 0], 4], [4, "place", [1, 2, 0], 0], [4, "angle", [-5], 2],
                                          [6, "place", [0, 0, 0], 0], [6, "angle", [0], 0]])
         self.assertEqual(out["shakes"], [[4, True, [[0, "offset", [0, 1, 0], 2], [2, "offset", [0, 0, 0], 2]]], [6, False, []]])
-        self.assertEqual(self.game.screen(self.spec(1011), "501.0"), {"known": False, "fades": [], "camera": [], "shakes": []})
+        self.assertEqual(self.game.screen(self.spec(1011), "501.0"), {"known": False, "fades": [], "camera": [], "shakes": [], "blurs": []})
+
+    def test_blur(self):
+        mix, soft = self.game.screen(self.spec(1011), "504.0")["blurs"]
+        self.assertEqual((mix["kind"], mix["start"], mix["end"]), ("mix", 4, 6))
+        self.assertEqual((soft["kind"], soft["start"], soft["end"], soft["steps"]), ("soft", 4, 6, []))
+        middle = [960, 540, 0]
+        self.assertEqual(mix["steps"], [
+            [0, "place", middle, 0], [0, "turn", [0, 0, 0], 0], [0, "size", [1.1, 1.1, 1], 0], [0, "color", [1, 1, 1, .2], 0],
+            [0, "center", middle, 0], [2, "place", [0, 0, 0], 3], [2, "turn", [0, 0, 0], 3], [2, "size", [1, 1, 1], 3],
+            [2, "color", [1, 0, 0, 1], 3], [2, "center", [0, 0, 0], 3]])
+
+    def test_blur_goes_on(self):
+        text = b"""local module = {}
+        function module.main(arg)
+          PostEffectCreate(1, "CPostEffect_Blur")
+          ModelAddModel(arg.actor, 1, "one")
+          Wait(10)
+          PostEffectPushBackup(1)
+          local late = PostEffectCreate(1, "CPostEffect_Blur", {scale = Vector3Make(2, 2, 2)}, 5, {}, {5})
+          for i = 1, 20 do PostEffectCreate(1, "CPostEffect_GaussianBlur") end
+          Wait(5)
+          ModelAddModel(arg.actor, 1, "two")
+          Wait(3)
+          BaseDelete(late)
+          PostEffectPopBackup(1)
+          PostEffectCreate(1)
+        end
+        return module"""
+        rows = [{"id": n, "enumName": name} for n, name in ((1, "one"), (2, "two"))]
+        first, second = [stage.read(text, rows, row, n) for n, row in enumerate(rows)]
+        self.assertEqual([(b["kind"], b["start"], b["end"]) for b in first.blurs], [("mix", 0, None), ("mix", 10, None)] + [("soft", 10, None)] * 6)
+        self.assertEqual([(b["kind"], b["start"], b["end"]) for b in second.blurs], [("mix", -15, None), ("mix", -5, 3)] + [("soft", -5, 3)] * 6)
+        self.assertEqual(second.blurs[1]["steps"][2], [0, "size", [2, 2, 2], 0])
 
     def test_enemies(self):
         out = self.game.enemies(self.spec(1011), "504.0", 1011, True)
@@ -385,6 +418,8 @@ class Looks(Case):
         self.assertEqual((out["skeleton"]["parents"], out["targets"]), ([-1, 0, 1, 0, 3, 4], [[4, 5], [2, -1]]))
         self.assertEqual(out["move"]["tracks"], [[4, 2, 1], [5, 2, 3]])
         self.assertEqual(out["steps"], [[[4, "offset", [0, -1, 0], 3]], [[4, "offset", [0, -2, 0], 3], [4, "shown", False, 0]]])
+        self.assertEqual(out["damage"], {"element": 1, "kind": 0, "numbers": [[[6, 30, [0, 0, 0]], [6, 100, [0, 2, 0]]], []]})
+        self.assertEqual(self.game.enemies(self.spec(1011), "503.0", 10, True)["damage"], {"element": -2, "kind": 0, "numbers": []})
         one = self.game.enemies(self.spec(1011), "504.0", 10, False)  # not a large one
         self.assertEqual((one["targets"], one["steps"]), ([[4, 5]], [[]]))
         self.assertEqual(self.game.enemies(self.spec(1011), "503.0", 10, True)["targets"], [])

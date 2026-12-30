@@ -224,6 +224,8 @@ def _act(r):
     out = {"ID": r.i32(), "enumName": r.text()}
     r.i32()  # the skill this one is a variant of
     out["name"], out["help"] = r.loc(), r.loc()
+    values = r.fixed(9)  # kind: 0 damage, 1 healing, 2 help, 3 harm. element: 0 fire, 1 wind, 2 ice, 3 star, -2 none
+    out["kind"], out["element"] = values[5], values[7]
     # The scripts that play the skill, each with the function "main". "_omit" is the short version.
     names = re.findall(rb"([A-Za-z0-9_/]+)\0\x05\0\0\0main\0", r.data[r.pos:])
     out["scripts"] = [n.decode() for n in names if not n.lower().endswith(b"_omit")]
@@ -262,12 +264,29 @@ READERS = {
     "wish": (_wish, False),
 }
 # Only read when a skill is shown with its sounds
+def _item(r):
+    out = {"ID": r.i32(), "enumName": r.text()}
+    r.i32(), r.text()
+    return {**out, "name": r.loc()}
+
+
+def _treasure(r):
+    """An Infernal Treasure, the weapon that lets a character use Hell Mode."""
+    out = {"ID": r.i32(), "enumName": r.text()}
+    r.text()
+    out["effect"], out["charge"] = r.loc(), r.loc()
+    _effect, out["act"], out["item"] = r.fixed(3)
+    return out
+
+
+# Read when they are needed first
+TREASURE_READERS = {"makaijingi": (_treasure, False), "item": (_item, False)}
 SOUND_READERS = {"se": (_se, False), "voice": (_voice, False), "voicetype": (_voicetype, False)}
 
 
 def parse(table, data):
     """Return {ID: row} for one table."""
-    read, whole = {**READERS, **SOUND_READERS}[table]
+    read, whole = {**READERS, **SOUND_READERS, **TREASURE_READERS}[table]
     out = {}
     try:
         for index, raw in enumerate(split_rows(data)):

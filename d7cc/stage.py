@@ -1,5 +1,5 @@
 """What a skill script does besides moving the character, by frame: sounds, the background,
-the enemies, fades of the screen and changes of the camera."""
+the enemies, fades and blur of the screen, and changes of the camera."""
 import re
 
 from . import script
@@ -8,6 +8,7 @@ from .script import Name, Table, Unknown
 FOREVER = 1 << 30
 MAX_EVENTS = 5000
 MAX_ENEMIES = 32
+MAX_BLURS = 8
 SCENE = re.compile(r"_[1-9]$")
 ENEMY = re.compile(r"arg\.(?:target|baseTarget)\.(\d+)$")
 # Red, green, blue and how solid it is
@@ -21,6 +22,10 @@ class Vector(Unknown):
         super().__init__()
         self.values = values
         self.parts = dict(zip("xyz", values))
+
+    def put(self, key, value):
+        if key in ("x", "y", "z") and type(value) in (int, float):
+            self.values["xyz".index(key)] = self.parts[key] = value
 
 
 class Fade(Unknown):
@@ -37,6 +42,14 @@ class Color(Unknown):
     def __init__(self, values):
         super().__init__()
         self.values = values
+
+
+class Blur(Unknown):
+    """An effect over the whole picture. "mix" lays the last picture over the new one, "soft" is an even blur."""
+
+    def __init__(self, kind, start, steps):
+        super().__init__()
+        self.event = {"kind": kind, "start": start, "end": None, "steps": steps}
 
 
 class Slide:
@@ -76,10 +89,32 @@ class Part:
         self.enemies = {n: [[0, name, value, 0] for name, value in state.items()] for n, state in stage.enemies.items()} if stage else {}
         self.camera = [[0, name, slide.new, 0] for name, slide in stage.camera.items() if any(slide.new)] if stage else []
         self.fades = [[0, "color", stage.color, 0]] if stage else []
+        self.blurs, self.numbers = [], {}  # numbers: {enemy: [[frame, percent of the damage, place]]}
 
 
 def _number(value, default=0.0, low=-1e5, high=1e5):
     return min(max(value, low), high) if type(value) in (int, float) and value == value else default
+
+
+def _color(value):
+    """Red, green, blue and how solid it is, or None."""
+    if isinstance(value, Name) and value.label.startswith("COLOR_"):
+        value = COLORS.get(value.label[6:])
+        return list(value) if value else None
+    if type(value) is int:  # alpha, blue, green, red
+        return [(value >> n & 255) / 255 for n in (0, 8, 16, 24)]
+    return list(value.values) if isinstance(value, Color) else None
+
+
+def _transform(value):
+    """Place, turn, size, color and center of a picture, from TransformMake or a table with these names."""
+    out = {"place": [0, 0, 0], "turn": [0, 0, 0], "size": [1, 1, 1], "color": [1, 1, 1, 1], "center": [0, 0, 0]}
+    parts = value.values if isinstance(value, Table) else {}
+    for key, name in (("pos", "place"), ("rot", "turn"), ("scale", "size"), ("center", "center")):
+        if isinstance(parts.get(key), Vector):
+            out[name] = [_number(v, d) for v, d in zip(parts[key].values, out[name])]
+    out["color"] = _color(parts.get("color")) or out["color"]
+    return out
 
 
 def _vector(value):
@@ -91,6 +126,7 @@ class Stage:
         """scenes: {model id or name: model id} of the skill's scenes, enemy: the name of the enemy's class."""
         self.scenes, self.frame, self.events, self.enemy = scenes, 0, 0, enemy
         self.enemies, self.color, self.faded = {}, [0, 0, 0, 0], 0
+        self.blurs, self.saved = [], []  # the ones that are on now, and those of the last backup
         self.camera = {"place": Slide([0, 0, 0]), "turn": Slide([0, 0, 0]), "angle": Slide([0]), "zoom": Slide([0])}
         self.parts = [Part(None)]
 
@@ -124,6 +160,9 @@ class Stage:
         if self.now.scene is None:  # also has what the script did before the first scene
             fresh.things, fresh.sounds, fresh.nodes = self.now.things, self.now.sounds, self.now.nodes
             self.parts.pop()
+        else:  # what is on goes on, and began that long ago
+            self.blurs = [Blur(b.event["kind"], b.event["start"] - self.frame, b.event["steps"]) for b in self.blurs]
+        fresh.blurs = [blur.event for blur in self.blurs]
         self.parts.append(fresh)
         self.frame = self.faded = 0
         for slide in self.camera.values():
@@ -163,20 +202,52 @@ class Stage:
     # the screen
     def do_ScreenFade(self, given):
         """(layer, color, fade)"""
-        color, frames = given[1], given[2].frames if isinstance(given[2], Fade) else 0
-        if isinstance(color, Name) and color.label.startswith("COLOR_"):
-            color = COLORS.get(color.label[6:])
-        elif type(color) is int:  # alpha, blue, green, red
-            color = [(color >> n & 255) / 255 for n in (0, 8, 16, 24)]
-        else:
-            color = getattr(color, "values", None) if isinstance(color, Color) else None
+        color, frames = _color(given[1]), given[2].frames if isinstance(given[2], Fade) else 0
         if color:
-            self.color, self.faded = list(color), self.frame + frames
+            self.color, self.faded = color, self.frame + frames
             self.add(self.now.fades, [self.frame, "color", self.color, frames])
         return Unknown()
 
     def do_ScreenFadeWait(self, given):
         self.frame = max(self.frame, self.faded)
+        return Unknown()
+
+    def do_TransformMake(self, given):
+        made = Table()
+        made.values.update(zip(("pos", "rot", "scale", "color", "center"), given))
+        return made
+
+    def do_PostEffectCreate(self, given):
+        """(layer, name of the effect, transform at the start, {transform, frame, fade}...)"""
+        name = given[1].label if isinstance(given[1], Name) else given[1]
+        if type(name) is not str or "blur" not in name.lower() or len(self.blurs) >= MAX_BLURS or self.frame >= FOREVER:
+            return Unknown()
+        steps = []
+        if "gaussian" not in name.lower():
+            steps = [[0, key, value, 0] for key, value in _transform(given[2]).items()]
+            for table in given[3:]:
+                values = table.list() if isinstance(table, Table) else []
+                if values:
+                    frame, fade = values[1] if len(values) > 1 else 0, values[2] if len(values) > 2 else None
+                    for key, value in _transform(values[0]).items():
+                        self.add(steps, [int(_number(frame, 0, 0)), key, value, fade.frames if isinstance(fade, Fade) else 0])
+            steps.sort(key=lambda step: step[0])
+        blur = Blur("mix" if steps else "soft", self.frame, steps)
+        self.blurs.append(blur)
+        self.add(self.now.blurs, blur.event)
+        return blur
+
+    def end(self, blurs):
+        for blur in blurs:
+            blur.event["end"] = min(self.frame, FOREVER)
+        self.blurs = [blur for blur in self.blurs if blur not in blurs]
+
+    def do_PostEffectPushBackup(self, given):
+        self.saved = [blur.event["steps"] for blur in self.blurs]
+        return Unknown()
+
+    def do_PostEffectPopBackup(self, given):
+        self.end([blur for blur in self.blurs if not any(blur.event["steps"] is steps for steps in self.saved)])
         return Unknown()
 
     # the camera of the scene
@@ -236,6 +307,14 @@ class Stage:
         number = self.foe(given[0])
         return self.hit(number, "offset", _vector(given[1]), given[2]) if number and isinstance(given[1], Vector) else Unknown()
 
+    def do_BattlePopupDamage(self, given):
+        """(battle, fight, who, where, percent of the damage)"""
+        number = self.foe(given[2])
+        if number and number <= MAX_ENEMIES:
+            # Where the enemy is counts as 0, so what is left is how far away from it the number is.
+            self.add(self.now.numbers.setdefault(number, []), [self.frame, _number(given[4], 100, 0, 100), _vector(given[3])])
+        return Unknown()
+
     # the background
     def make(self, kind, source):
         if len(self.now.things) >= 50:
@@ -284,7 +363,14 @@ class Stage:
     def do_ObjectDelete(self, given):
         return self.change(given[0], "shown", False)
 
-    do_BaseDelete = do_MapDelete = do_ModelDelete = do_ObjectDelete
+    def do_BaseDelete(self, given):
+        if isinstance(given[0], Blur):
+            # A scene that began since then has its own copy.
+            self.end([blur for blur in self.blurs if blur is given[0] or blur.event["steps"] is given[0].event["steps"]])
+            return Unknown()
+        return self.do_ObjectDelete(given)
+
+    do_MapDelete = do_ModelDelete = do_ObjectDelete
 
     # The character stands at the start of the scene, not turned.
     def read(self, given, name):

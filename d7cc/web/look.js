@@ -531,6 +531,179 @@ class Figure {
   }
 }
 
+const QUAD_VERTEX = `#version 300 es
+in vec2 position;
+uniform mat4 matrix;
+uniform bool upright;
+out vec2 at;
+void main() {
+  at = vec2(position.x, upright ? position.y : 1. - position.y);
+  gl_Position = matrix * vec4(position, 0, 1);
+}`;
+const QUAD_PIXEL = `#version 300 es
+precision highp float;
+uniform sampler2D picture;
+uniform vec4 tint;
+uniform vec2 along;
+uniform bool upright;
+in vec2 at;
+out vec4 color;
+void main() {
+  if (along != vec2(0)) {
+    vec3 sum = vec3(0);
+    float all = 0.;
+    for (int i = -8; i <= 8; i++) {
+      float part = exp(-float(i * i) / 32.);
+      sum += texture(picture, at + along * float(i)).rgb * part;
+      all += part;
+    }
+    color = vec4(sum / all, 1);
+  } else {
+    vec4 found = texture(picture, at);
+    color = vec4(found.rgb * tint.rgb, tint.a * (upright ? found.a : 1.));
+  }
+}`;
+// The picture as the game's scripts see it, with 0, 0 at the upper left
+const WIDE = 1920, HIGH = 1080, PAGE = [2 / WIDE, 0, 0, 0, 0, -2 / HIGH, 0, 0, 0, 0, 0, 0, -1, 1, 0, 1];
+const FULL = [2, 0, 0, 0, 0, -2, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1];
+const NOTHING = new Float32Array(2);
+
+// Flat pictures over the scene: damage numbers, and the blur that some skills use.
+class Overlay {
+  constructor(gl) {
+    this.gl = gl;
+    Object.assign(this, makeProgram(gl, QUAD_VERTEX, QUAD_PIXEL, ["position"]));
+    this.array = gl.createVertexArray();
+    gl.bindVertexArray(this.array);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 0, 1, 1, 0, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+    this.texts = new Map();
+    this.size = ""; this.trails = new Map(); this.last = null;
+  }
+
+  quad(texture, matrix, { tint = [1, 1, 1, 1], along = NOTHING, upright = false, mix = false }) {
+    const { gl, at } = this;
+    gl.useProgram(this.program);
+    gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE);
+    if (mix) { gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE); }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform1i(at.picture, 0);
+    gl.uniformMatrix4fv(at.matrix, false, matrix);
+    gl.uniform4f(at.tint, ...tint);
+    gl.uniform2f(at.along, ...along);
+    gl.uniform1i(at.upright, upright ? 1 : 0);
+    gl.bindVertexArray(this.array);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE);
+  }
+
+  texture(width, height) {
+    const { gl } = this, texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    if (width) gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+    for (const key of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, key, gl.LINEAR);
+    for (const key of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, key, gl.CLAMP_TO_EDGE);
+    return texture;
+  }
+
+  // White digits with a dark edge. The tint gives them their color.
+  text(text) {
+    if (!this.texts.has(text)) {
+      const { gl } = this, canvas = document.createElement("canvas"), font = "italic 900 96px Arial, 'Liberation Sans', sans-serif";
+      let pen = canvas.getContext("2d");
+      pen.font = font;
+      canvas.width = Math.ceil(pen.measureText(text).width) + 40; canvas.height = 124;
+      pen = canvas.getContext("2d");
+      Object.assign(pen, { font, textAlign: "center", textBaseline: "middle", lineJoin: "round", lineWidth: 18, strokeStyle: "#1a0f14", fillStyle: "#fff" });
+      pen.strokeText(text, canvas.width / 2, 66);
+      pen.fillText(text, canvas.width / 2, 66);
+      const texture = this.texture();
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+      if (this.texts.size > 40) { for (const old of this.texts.values()) gl.deleteTexture(old.texture); this.texts.clear(); }
+      this.texts.set(text, { texture, wide: canvas.width / canvas.height });
+    }
+    return this.texts.get(text);
+  }
+
+  // ---- blur
+  target(width, height) {
+    const { gl } = this, texture = this.texture(width, height), frame = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    return { texture, frame };
+  }
+
+  forget() {
+    const { gl } = this;
+    if (!this.size) return;
+    for (const { texture, frame } of [this.now, this.spare, ...this.trails.values()]) { gl.deleteTexture(texture); gl.deleteFramebuffer(frame); }
+    gl.deleteFramebuffer(this.raw);
+    this.buffers.forEach(b => gl.deleteRenderbuffer(b));
+    this.trails.clear();
+    this.size = ""; this.last = null;
+  }
+
+  prepare(width, height) {
+    const { gl } = this, size = `${width} ${height}`;
+    if (this.size === size) return;
+    this.forget();
+    this.size = size; this.width = width; this.height = height;
+    this.now = this.target(width, height); this.spare = this.target(width, height);
+    this.raw = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.raw);
+    this.buffers = [[gl.RGBA8, gl.COLOR_ATTACHMENT0], [gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT]].map(([kind, place]) => {
+      const buffer = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, Math.min(4, gl.getParameter(gl.MAX_SAMPLES)), kind, width, height);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, place, gl.RENDERBUFFER, buffer);
+      return buffer;
+    });
+  }
+
+  copy(from, to) {
+    const { gl, width, height } = this;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, from);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to);
+    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+  }
+
+  // Lays the last picture of a blur over the new one, and keeps the result for the next frame.
+  mix(blur, frame) {
+    const { gl } = this, old = this.trails.get(blur);
+    if (old) {
+      const { place, turn, size, color, center } = stateAt(blur.steps, frame - blur.start);
+      const back = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...center.map(v => -v), 1], whole = [WIDE, 0, 0, 0, 0, HIGH, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.now.frame);
+      this.quad(old.texture, multiply(PAGE, multiply(compose(size, angles(turn.map(v => v * Math.PI / 180)), place), multiply(back, whole))), { tint: color, mix: true });
+    } else this.trails.set(blur, this.target(this.width, this.height));
+    this.copy(this.now.frame, this.trails.get(blur).frame);
+  }
+
+  soften() {
+    const { gl } = this, step = this.height / HIGH * 1.5;
+    for (const [from, to, along] of [[this.now, this.spare, [step / this.width, 0]], [this.spare, this.now, [0, step / this.height]]]) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, to.frame);
+      this.quad(from.texture, FULL, { along });
+    }
+  }
+}
+
+// How high a number is above its place: it falls and bounces like in the game.
+const bounce = x => {
+  for (const [end, middle, low] of [[1 / 2.75, 0, 0], [2 / 2.75, 1.5 / 2.75, .75], [2.5 / 2.75, 2.25 / 2.75, .9375], [2, 2.625 / 2.75, .984375]])
+    if (x < end) return 1 - 7.5625 * (x - middle) ** 2 - low;
+  return 0;
+};
+const NUMBER_TIME = 60, NUMBER_FADE = 5, HEALING = 1;
+const ELEMENT_COLORS = [[255, 160, 120], [200, 255, 120], [120, 200, 255], [200, 140, 255]], HEALING_COLOR = [128, 255, 128];
+
 // The enemies of a skill scene. They all look the same, and stand until the scene says that they are hit.
 class Enemies {
   constructor(gl, program, places, { model, stand, damage, scale }) {
@@ -553,6 +726,34 @@ class Enemies {
       }
       return { place, since, steps: places.steps[n] };
     });
+    const { element, kind, numbers } = places.damage;
+    this.healing = kind === HEALING;
+    this.color = (this.healing ? HEALING_COLOR : ELEMENT_COLORS[element] || [255, 255, 255]).map(v => v / 255);
+    this.told = numbers.some(list => list.length);
+    // Most scripts leave the numbers to the time after the scene. Then the first hit has to do.
+    this.numbers = this.told ? numbers : this.targets.map(({ since }) => {
+      const first = kind <= 0 ? since.findIndex(start => start < 0) : -1;
+      return first < 0 ? [] : [[first, 100, [0, 0, 0]]];
+    });
+  }
+
+  // The numbers that can be seen now: [text, place, how solid]
+  popups(frame, rate, amount) {
+    const out = [];
+    this.numbers.forEach((list, n) => {
+      let percent = 0;
+      for (const [start, more, offset] of list) {
+        const before = Math.floor(amount * percent / 100), gone = (frame - start) / rate * 60;
+        percent = Math.min(100, percent + more);
+        const text = String(Math.floor(amount * percent / 100) - before);
+        if (gone < 0 || gone >= NUMBER_TIME || start >= this.frames || text === "0") continue;
+        const world = this.skeleton.worlds(start)[this.targets[n].place], moved = stateAt(this.targets[n].steps, start).offset || [0, 0, 0];
+        const up = this.healing ? gone / NUMBER_TIME : bounce(gone / NUMBER_TIME);
+        out.push([text, [0, 1, 2].map(k => world[12 + k] + moved[k] + offset[k] + (k === 1 ? up : 0)),
+          Math.min(1, gone / NUMBER_FADE, (NUMBER_TIME - gone) / NUMBER_FADE)]);
+      }
+    });
+    return out;
   }
 
   free() { this.figure.free(); }
@@ -584,7 +785,7 @@ class Viewer {
     if (!gl) throw new Error("This browser cannot show 3D models (WebGL 2 is off).");
     Object.assign(this, makeProgram(gl, VERTEX_SHADER, PIXEL_SHADER, ["position", "normal", "uv", "weights", "bones"]));
     gl.useProgram(this.program);
-    this.effects = this.scenery = this.enemies = this.screen = null; this.alone = false;
+    this.effects = this.scenery = this.enemies = this.screen = this.amount = null; this.alone = false;
     this.figure = new Figure(gl, this);
     gl.uniform1i(this.at.joints, 1);
     gl.enable(gl.DEPTH_TEST);
@@ -703,13 +904,54 @@ class Viewer {
 
   paint() { return this.painter = this.painter || makeProgram(this.gl, EFFECT_VERTEX, EFFECT_PIXEL, ["position", "normal", "uv", "weights", "bones", "tint"]); }
 
-  showFrame(frame) {
+  showFrame(frame) { this.pose(frame); this.draw(); }
+
+  pose(frame) {
     const { skeleton } = this.figure;
     this.figure.showFrame(frame);
     this.frame = frame;
     // Skill scenes go far away from the start, so the view goes along.
     this.along = skeleton.move && skeleton.move.scene ? skeleton.moved(frame) : [0, 0, 0];
-    this.draw();
+  }
+
+  get overlay() { return this.flat = this.flat || new Overlay(this.gl); }
+
+  blursAt(frame) { return this.screen ? this.screen.blurs.filter(b => b.start <= frame && (b.end === null || b.end > frame)) : []; }
+
+  // A scene with blur. Every picture needs the ones before it, so a jump has to draw a few of them first.
+  smear(width, height) {
+    const { gl, overlay, frame } = this, blurs = this.blursAt(frame), mixes = blurs.filter(b => b.kind === "mix");
+    overlay.prepare(width, height);
+    const view = [this.turn, this.tilt, this.zoom, ...this.center, this.reach, this.sceneCamera, this.alone,
+      this.model, this.effects, this.scenery, this.enemies, this.screen], { last } = overlay;
+    let first = frame;
+    if (last && last.frame < frame && last.frame >= frame - 8 && last.view.every((v, n) => v === view[n])) first = last.frame + 1;
+    else {
+      overlay.trails.forEach(({ texture, frame: buffer }) => { gl.deleteTexture(texture); gl.deleteFramebuffer(buffer); });
+      overlay.trails.clear();
+      for (const blur of mixes) {
+        const solid = Math.min(.999, stateAt(blur.steps, frame - blur.start).color[3]);
+        const needed = solid > 0 ? Math.min(30, Math.ceil(Math.log(.01) / Math.log(solid))) : 0;
+        first = Math.min(first, Math.max(0, blur.start, frame - needed));
+      }
+    }
+    for (let k = first; k <= frame; k++) {
+      if (this.frame !== k) this.pose(k);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, overlay.raw);
+      this.drawScene(width, height, false, true);
+      overlay.copy(overlay.raw, overlay.now.frame);
+      const on = this.blursAt(k);
+      for (const [blur, { texture, frame: buffer }] of overlay.trails) if (!on.includes(blur)) {
+        gl.deleteTexture(texture); gl.deleteFramebuffer(buffer);
+        overlay.trails.delete(blur);
+      }
+      for (const blur of on) if (blur.kind === "mix") overlay.mix(blur, k);
+    }
+    overlay.last = { frame, view };
+    if (blurs.length > mixes.length) overlay.soften();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    overlay.quad(overlay.now.texture, FULL, {});
+    this.drawNumbers(width, height);
   }
 
   setColors(colors) {
@@ -739,11 +981,20 @@ class Viewer {
     const w = width || Math.round(canvas.clientWidth * ratio), h = height || Math.round(canvas.clientHeight * ratio);
     if (!w || !h) return;
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    if (!width && this.model && this.blursAt(this.frame).length) return this.smear(w, h);
+    if (this.flat && !width) this.flat.forget();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.drawScene(w, h, Boolean(width), false);
+    if (!width) this.drawNumbers(w, h);
+  }
+
+  drawScene(w, h, alone, blurred) {
+    const gl = this.gl;
     gl.viewport(0, 0, w, h);
-    const effects = !width && this.effects && this.frame < this.effects.frames ? this.effects : null;
-    const scenery = !width && this.scenery, enemies = !width && this.enemies && this.frame < this.enemies.frames ? this.enemies : null;
+    const effects = !alone && this.effects && this.frame < this.effects.frames ? this.effects : null;
+    const scenery = !alone && this.scenery, enemies = !alone && this.enemies && this.frame < this.enemies.frames ? this.enemies : null;
     // Light can only be added to something dark.
-    gl.clearColor(...(effects || scenery || enemies ? [.11, .11, .15, 1] : [0, 0, 0, 0]));
+    gl.clearColor(...(effects || scenery || enemies || blurred ? [.11, .11, .15, 1] : [0, 0, 0, 0]));
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!this.model) return;
     let lens = 4, half = this.reach / this.zoom, rotate, view;
@@ -799,6 +1050,20 @@ class Viewer {
       for (const see of [false, true]) for (const list of lists)
         if ((see ? list.clear : list.solid).length) list.model.draw(list, see, whole, sun, line);
       gl.cullFace(gl.BACK);
+    }
+    this.whole = whole; this.near = near;
+  }
+
+  drawNumbers(w, h) {
+    const { enemies, whole } = this;
+    if (!enemies || !this.amount || !this.model || this.frame >= enemies.frames) return;
+    for (const [text, at, solid] of enemies.popups(this.frame, this.rate, this.amount)) {
+      const [x, y, depth] = [0, 1, 3].map(k => whole[k] * at[0] + whole[k + 4] * at[1] + whole[k + 8] * at[2] + whole[k + 12]);
+      if (depth < this.near) continue;
+      // Longer numbers are larger, as in the game.
+      const { texture, wide } = this.overlay.text(text), tall = text.length < 6 ? .11 : text.length < 9 ? .165 : .22, long = tall * wide * h / w;
+      this.overlay.quad(texture, [long, 0, 0, 0, 0, -tall, 0, 0, 0, 0, 1, 0, x / depth - long / 2, y / depth + tall / 2, 0, 1],
+        { tint: [...enemies.color, solid], upright: true, mix: true });
     }
   }
 

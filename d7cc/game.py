@@ -29,6 +29,19 @@ MODEL_BASE = 401200000           # + (character ID - 12000)
 FACE_BASE, TEXTURE_BASE = 4000, 23000  # + 10 * (wish ID - 1910)
 TEXTURE_SLOTS = 8                # big portrait, small portrait, six cut-ins
 MAX_PORTRAIT_COLORS = 6
+TALK_BASE, TALK_STEP = 145000000, 100  # + step * (character ID - 12000), then 1 to 13 for the lines
+TALK_LINES = 13
+TALK_SCRIPT = "data/script/d7cc_talk.lua"
+# The game keeps Hell Mode locked until a script releases it. Talking to the character does that.
+TALK_LUA = b"""-- Runs when you talk to a character from the D7 Character Creator (arg1 = character ID).
+local module = {}
+
+function module.release(arg)
+  GameReleaseMakaiJingi(arg.arg1)
+end
+
+return module
+"""
 # Overlord draws a custom portrait with the picture positions of window face 1010.
 PORTRAIT_DONOR = 1010
 
@@ -70,7 +83,7 @@ BODY_FIELDS = ("width", "height", "cellSize", "cellType", "hitRadius", "activate
 
 # What characters from older versions may not have yet.
 BLANK = {"look": {"body": "own", "hair": "own", "face": "own", "size": 100, "colors": {}}, "portrait": False, "cutin": False,
-         "voice": "own"}
+         "voice": "own", "treasure": "own"}
 # What a voice can be tried with: label, kinds of lines
 VOICE_LINES = (("Attack", ("ATTACK1", "ATTACK2", "POW_ATTACK")), ("Skill", ("ATTACK_DECLARE", "FINISH_BLOW")),
                ("Damage", ("DAMAGE",)), ("Defeat", ("DEFEAT",)), ("Healing", ("HEAL",)), ("Level up", ("LV_UP",)),
@@ -273,6 +286,10 @@ def _look(look):
     return bool(look["body"] != "own" or look["hair"] != "own" or look["face"] != "own" or look["colors"] or look["size"] != 100)
 
 
+def _talk_id(ident):
+    return TALK_BASE + TALK_STEP * (ident - CHARACTER_IDS[0])
+
+
 def _slots(wish):
     """(window face ID, first texture ID) of a character."""
     return FACE_BASE + 10 * (wish - WISH_IDS[0]), TEXTURE_BASE + 10 * (wish - WISH_IDS[0])
@@ -300,7 +317,7 @@ class Game:
         self.assets = Assets(self.folder, self._mods(), skip=(MOD,))
         self.sources = OrderedDict()
         self.scenes = None
-        self.sounds = self.voices = None
+        self.sounds = self.voices = self.treasures = None
 
     def _mods(self):
         """Mods that are switched on, in loading order. Without a list the loader loads all."""
@@ -335,7 +352,7 @@ class Game:
     def other_mod_ids(self):
         """IDs in the JSON files of every other mod, switched on or not."""
         used = {name: {} for name in ("character", "characlass", "charahelp", "wish",
-                                     "model", "modelinfo", "modelsequence", "texture")}
+                                     "model", "modelinfo", "modelsequence", "texture", "talk")}
         for name, ids in used.items():
             for path in (self.folder / "mods").glob("*/databases/%s/*.json" % name):
                 mod = path.parents[2].name
@@ -353,6 +370,7 @@ class Game:
             taken |= set(self.tables[name]) | set(others[name])
         for name in ("model", "modelinfo", "modelsequence"):
             taken |= {i - MODEL_BASE + CHARACTER_IDS[0] for i in others[name]}
+        taken |= {CHARACTER_IDS[0] + (i - TALK_BASE) // TALK_STEP for i in others["talk"]}
         wishes = set(self.tables["wish"]) | set(others["wish"]) | set(rules)
         wishes |= {e["wish"] for e in entries.values()}
         for wish in WISH_IDS:
@@ -378,7 +396,7 @@ class Game:
             out.append({"id": row["ID"], "name": tables.clean(row["name"]["en"]),
                         "title": tables.clean(row["tribalName"]["en"]),
                         "unique": FEATURE_UNIQUE in row["feature"], "tier": row["jobRank"],
-                        "color": row["colorID"], "monster": self._is_monster(row)})
+                        "color": row["colorID"], "treasure": max(0, row["makaiJingiID"]), "monster": self._is_monster(row)})
         return out
 
     def evilities(self):
@@ -482,6 +500,10 @@ class Game:
         out["look"] = self._check_look(spec.get("look"), problems, number)
         out["color"] = number(spec.get("color"), "Color", 0,
                               self.color_count(self._body(base["ID"], out["look"])) - 1)
+        out["treasure"] = spec.get("treasure", "own")
+        if out["treasure"] != "own" and (type(out["treasure"]) is not int or
+                                         out["treasure"] and out["treasure"] not in self._treasures()):
+            problems.append("Choose the Infernal Treasure from the list.")
         out["voice"] = spec.get("voice", "own")
         if out["voice"] != "own" and (type(out["voice"]) is not int or out["voice"] and out["voice"] not in self._voices()):
             problems.append("The chosen voice is not in the game's tables.")
@@ -698,10 +720,10 @@ class Game:
         return out
 
     def screen(self, spec, ident):
-        """Fades of the screen and what the script does to the camera of the scene."""
+        """Fades and blur of the screen and what the script does to the camera of the scene."""
         acts = self._stage(spec, ident)[1]
         return {"known": acts is not None, "fades": acts.fades if acts else [], "camera": acts.camera if acts else [],
-                "shakes": acts.shakes if acts else []}
+                "shakes": acts.shakes if acts else [], "blurs": acts.blurs if acts else []}
 
     def _targets(self, spec, ident):
         """The places for enemies in a scene."""
@@ -717,6 +739,9 @@ class Game:
         if not many:
             out["targets"] = out["targets"][:1]
         acts = self._stage(spec, ident, max(1, len(out["targets"])), row)[1]
+        skill = self.tables["act"].get(int(ident.partition(".")[0]), {})
+        out["damage"] = {"element": skill.get("element", -2), "kind": skill.get("kind", 0),
+                         "numbers": [acts.numbers.get(n + 1, []) if acts else [] for n in range(len(out["targets"]))]}
         out["steps"] = [acts.enemies.get(n + 1, []) if acts else [] for n in range(len(out["targets"]))]
         return out
 
@@ -769,6 +794,34 @@ class Game:
             if ids:
                 out.append({"name": label, "ids": ids})
         return {"id": ident, "lines": out}
+
+    def _treasures(self):
+        """{ID: row}, without the names of the weapons if those cannot be read."""
+        with self.lock:
+            if self.treasures is None:
+                found = {}
+                for name in tables.TREASURE_READERS:
+                    try:
+                        found[name] = tables.parse(name, (self.folder / TABLE_DIR / (name + ".dat")).read_bytes())
+                    except (FileNotFoundError, tables.TableError):
+                        found[name] = {}
+                for row in found["makaijingi"].values():
+                    row["name"] = tables.clean(found["item"][row["item"]]["name"]["en"]) if row["item"] in found["item"] else ""
+                self.treasures = found["makaijingi"]
+            return self.treasures
+
+    def treasure_list(self):
+        """The Infernal Treasures with who has them."""
+        users = {}
+        for row in self.tables["character"].values():
+            name = tables.clean(row["name"]["en"])
+            if row["ID"] not in CHARACTER_IDS and name and name not in users.setdefault(row["makaiJingiID"], []):
+                users[row["makaiJingiID"]].append(name)
+        acts = {act["id"]: act["name"] for act in self.acts()}
+        return [{"id": n, "name": row["name"] or "Treasure %d" % n, "effect": tables.clean(row["effect"]["en"]),
+                 "charge": tables.clean(row["charge"]["en"]), "users": users.get(n, [])[:6],
+                 "skill": acts.get(row["act"], "")}
+                for n, row in self._treasures().items() if n > 0]
 
     def _sound_tables(self):
         with self.lock:
@@ -1011,6 +1064,12 @@ class Game:
             row[key] = spec[key]
         if spec["voice"] != "own":
             row["voiceID"] = spec["voice"]
+        if spec["treasure"] != "own":
+            row["makaiJingiID"] = spec["treasure"]
+        talks = {}
+        if row["makaiJingiID"] > 0:
+            row["talkID"] = _talk_id(ident)
+            talks = self._talk_rows(ident)
         if _look(spec["look"]):
             body = self._body(spec["base"], spec["look"])
             row.update({key: body[key] for key in BODY_FIELDS}, modelID=_model_id(ident), colorID=0)
@@ -1043,7 +1102,27 @@ class Game:
         return {"character/%d_CHARA_%s.json" % (ident, tag): row,
                 "characlass/%d_CHARA_CLASS_%s.json" % (ident, tag): klass,
                 "charahelp/%d_%s.json" % (ident, tag): helps,
-                "wish/%d_WISH_%s.json" % (wish, tag): bill}
+                "wish/%d_WISH_%s.json" % (wish, tag): bill, **talks}
+
+    def _talk_rows(self, ident):
+        """What the character says in the base. Each line also releases Hell Mode."""
+        text = lambda value: {"text": {lang: value for lang in LANGS}, "talkNo": 0}
+
+        def command(number, words=("", ""), numbers=(), lines=("",)):
+            return {"id": number, "condOnFlag": [], "condOffFlag": [], "textArg": list(words),
+                    "numArg": (list(numbers) + [0] * 10)[:10], "textLine": [text(line) for line in lines]}
+        out = {}
+        for n in range(1, TALK_LINES + 1):
+            tag = "TALK_BASE_D7CC_%d_%02d" % (ident, n)
+            # The same steps as the lines of Overlord's own characters.
+            out["talk/%d_%s.json" % (_talk_id(ident) + n, tag)] = {
+                "id": _talk_id(ident) + n, "enumName": tag, "condOnFlag": [], "condOffFlag": [],
+                "commands": [command(1), command(201, numbers=[3]), command(201, numbers=[4]),
+                             command(6, (Path(TALK_SCRIPT).stem, "release"), [ident]),
+                             command(2, (tag, ""), [0, 2], ("My Infernal Treasure is ready.", "Hell Mode is all mine to use!")),
+                             command(5), command(202, numbers=[3]), command(202, numbers=[4]), command(3)],
+                "version": 0, "region": 0, "product": 0, "platform": 0}
+        return out
 
     # ---- writing
 
@@ -1071,6 +1150,7 @@ class Game:
         first = _slots(wish)[1]
         rows = [("character", ident), ("characlass", ident), ("charahelp", ident), ("wish", wish)]
         rows += [(table, _model_id(ident)) for table in ("model", "modelinfo", "modelsequence")]
+        rows += [("talk", _talk_id(ident) + n) for n in range(1, TALK_LINES + 1)]
         rows += [("texture", first + n) for n in range(TEXTURE_SLOTS)]
         for table, number in rows:
             yield from (self.mod / "databases" / table).glob("%d_*.json" % number)
@@ -1108,6 +1188,8 @@ class Game:
             else:
                 raise CreatorError("That character no longer exists.")
             rows, files = self.build(spec, ident, wish), self._pictures(spec, ident, images)
+            if any(name.startswith("talk/") for name in rows):
+                files[TALK_SCRIPT] = TALK_LUA
             rows.update(self._texture_rows(spec, ident, wish))
             if _look(spec["look"]):
                 more, extra = self._build_look(spec, ident)
@@ -1126,6 +1208,7 @@ class Game:
             for path in list(self._own_files(ident, wish)):
                 if path not in keep:
                     path.unlink()
+            self._drop_script(entries)
             # Without this file the loader loads every mod, so do not create it.
             enabled = self.folder / ENABLED
             if enabled.is_file():
@@ -1151,7 +1234,12 @@ class Game:
                 (self.mod / ("files/data/model/character/d7cc_%d" % ident)).rmdir()
             except OSError:
                 pass  # never made, or holds something that is not ours
+            self._drop_script(entries)
             self._write_manifest(entries)
+
+    def _drop_script(self, entries):
+        if not any("files/" + TALK_SCRIPT in entry["files"] for entry in entries.values()):
+            (self.mod / "files" / TALK_SCRIPT).unlink(missing_ok=True)
 
     def characters(self):
         """Our characters with anything that stops them from working."""
@@ -1170,6 +1258,7 @@ class Game:
                       if _model_id(ident) in others[t]}
             clash |= {others["texture"][_slots(wish)[1] + n] for n in range(TEXTURE_SLOTS)
                       if _slots(wish)[1] + n in others["texture"]}
+            clash |= {mod for i, mod in others["talk"].items() if 0 < i - _talk_id(ident) <= TALK_LINES}
             if clash:
                 problems.append("Uses the same ID as the mod %s." % ", ".join(sorted(clash)))
             if len(list(self._own_files(ident, wish))) < 4 or \

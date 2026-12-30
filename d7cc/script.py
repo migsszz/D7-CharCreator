@@ -25,6 +25,9 @@ class Unknown:
         """count: how many numbered parts it has, if that is known."""
         self.label, self.parts, self.count = label, {}, count
 
+    def put(self, key, value):
+        """What scripts store in things that are not known does not matter."""
+
     def part(self, key):
         if self.count is not None and type(key) is int and not 0 < key <= self.count:
             return None
@@ -148,6 +151,8 @@ class Machine:
             if len(thing.values) > 20000:
                 raise Stop
             thing.values[self.key(key)] = value
+        elif isinstance(thing, Unknown):
+            thing.put(key, value)
 
     @staticmethod
     def key(key):

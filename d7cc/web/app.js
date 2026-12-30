@@ -3,7 +3,7 @@ const token = document.querySelector("meta[name=d7cc-token]").content;
 const view = document.getElementById("view");
 const messageBox = document.getElementById("message");
 let data = null, state = null, dirty = false, messageTimer, viewer = null;
-let soundVolume = .6, voiceLanguage = "jp", enemyId = null, manyEnemies = true;  // kept while the page is open
+let soundVolume = .6, voiceLanguage = "jp", enemyId = null, manyEnemies = true, damageShown = true, damageAmount = 12345;  // kept while the page is open
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -99,17 +99,21 @@ async function remove(c) {
 }
 
 // A search box with a list of matches under it.
-function picker(items, label, line, choose, extra) {
+// now: tells which item is in use. The list stays open and where it is when something is picked.
+function picker(items, label, line, choose, extra, now = () => false) {
   const input = el("input", { type: "search", placeholder: label, "aria-label": label });
   const list = el("div", { className: "pick" });
   const refresh = () => {
     const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
     const hits = items().filter(i => words.every(w => i.text.includes(w)));
-    list.replaceChildren(...hits.slice(0, 80).map(i => el("button", { type: "button", onclick: () => choose(i) }, ...line(i))));
+    const top = list.scrollTop, at = [...list.children].indexOf(document.activeElement);
+    list.replaceChildren(...hits.slice(0, 80).map(i => el("button", { type: "button", className: now(i) ? "now" : "", "aria-pressed": String(now(i)), onclick: () => choose(i) }, ...line(i))));
     if (!hits.length) list.append(el("p", { className: "soft" }, "No matches."));
     if (hits.length > 80) list.append(el("p", { className: "soft" }, `${hits.length - 80} more. Type to narrow the list.`));
+    list.scrollTop = top;
+    if (at >= 0 && list.children[at]) list.children[at].focus({ preventScroll: true });
   };
-  input.oninput = refresh;
+  input.oninput = () => { refresh(); list.scrollTop = 0; };
   refresh();
   return { node: el("div", {}, input, extra, list), refresh, input };
 }
@@ -311,21 +315,42 @@ function lookSection(spec, colors, touch) {
   const enemyChanged = () => { foes.again(); audio.again(); };
   const enemyPicker = picker(() => data.bases.filter(b => b.tier === 0 && b.monster !== null), "Search by name, title or ID",
     b => [el("strong", {}, b.name), " ", el("span", { className: "soft" }, `${b.title} · ID ${b.id}`)],
-    b => { enemyId = b.id; enemyName.textContent = b.name; enemyBox.open = false; enemyChanged(); });
+    b => { enemyId = b.id; enemyName.textContent = b.name; enemyPicker.refresh(); enemyChanged(); }, null, b => b.id === enemyId);
   const enemyBox = el("details", {}, el("summary", {}, "Choose the enemy (now ", enemyName, ")"), enemyPicker.node);
   const enemyCount = el("select", { "aria-label": "Number of enemies", onchange: () => { manyEnemies = enemyCount.value === "all"; enemyChanged(); } },
     ...[["all", "as many as fit"], ["one", "only one"]].map(([value, title]) => el("option", { value, selected: (value === "all") === manyEnemies }, title)));
+  const numberNote = el("p", { className: "soft" });
+  const numberBox = el("input", { type: "checkbox", checked: damageShown, onchange: () => numberChanged() });
+  const numberSize = el("input", { type: "number", min: 1, max: 9e15, step: 1, value: damageAmount, "aria-label": "Damage to show", oninput: () => numberChanged() });
+  const numberLine = el("div", {}, el("label", {}, numberBox, " Show damage numbers"), " ", numberSize, " (only an example, not what the skill does)");
+  const showNumbers = () => {
+    numberNote.hidden = !damageShown;
+    if (viewer) viewer.amount = damageShown ? damageAmount : null;
+  };
+  const numberChanged = () => {
+    const amount = Math.floor(Number(numberSize.value));
+    if (amount >= 1 && amount <= 9e15) damageAmount = amount;
+    damageShown = numberBox.checked;
+    showNumbers();
+    viewer.draw();
+  };
   const foes = extra("Show enemies (never part of your pictures)", "/api/enemies", "Loading the enemies...", async data => {
     viewer.setEnemies(null);
+    showNumbers();
+    numberNote.textContent = "";
     if (!data) return "";
     if (!data.targets.length) return "This scene has no place for enemies.";
     const turn = ticket, id = enemyId, model = await enemyModel(id);
     if (turn !== ticket || id !== enemyId || !foes.on() || !canvas.isConnected) return "";
     viewer.setEnemies(data, model);
     viewer.draw();
+    const { told, numbers } = viewer.enemies;
+    numberNote.textContent = numbers.every(list => !list.length) ? "This scene has no damage to show."
+      : told ? "The script of this skill shows the number itself."
+        : "The game shows the number of this skill after the scene. Here it appears with the first hit.";
     return model.stand ? "" : `${nameOf(id)} has no animations, so it does not move.`;
-  }, { more: [" ", enemyCount, enemyBox], ask: () => ({ enemy: enemyId, many: manyEnemies }), changed: () => audio.again() });
-  const screen = extra("Show fades, shakes and camera moves of the script", "/api/screen", "Loading the screen effects...", data => {
+  }, { more: [" ", enemyCount, enemyBox, numberLine, numberNote], ask: () => ({ enemy: enemyId, many: manyEnemies }), changed: () => audio.again() });
+  const screen = extra("Show fades, shakes, blur and camera moves of the script", "/api/screen", "Loading the screen effects...", data => {
     viewer.setScreen(data);
     return data && !data.known ? "The script of this skill could not be followed, so its screen effects are not known." : "";
   });
@@ -446,24 +471,37 @@ function lookSection(spec, colors, touch) {
     Object.assign(look, before); spec.color = beforeColor; drawParts();
   };
   const partRow = part => {
-    const value = look[part], isBody = part === "body", title = { body: "Body", hair: "Hair", face: "Face" }[part];
+    const isBody = part === "body", title = { body: "Body", hair: "Hair", face: "Face" }[part];
     const kind = (data.bases.find(b => b.id === spec.base) || {}).monster;
     const all = el("input", { type: "checkbox" });
-    const fits = b => b.id !== owner(part) && b.tier === 0 && b.monster !== null && (!isBody || all.checked || b.monster === kind);
+    const fits = b => b.tier === 0 && b.monster !== null && (!isBody || all.checked || b.monster === kind);
     const box = picker(() => data.bases.filter(fits), "Search by name, title or ID",
       b => [el("strong", {}, b.name), " ", el("span", { className: "soft" }, `${b.title} · ID ${b.id}`)],
       b => act(() => isBody ? setBody(b.id) : setPart(part, b.id))(),
-      isBody ? el("label", { className: "soft" }, all, kind ? " Show humanoids too (weapon moves and skills may not work)" : " Show monsters too (weapon moves and skills may not work)") : null);
+      isBody ? el("label", { className: "soft" }, all, kind ? " Show humanoids too (weapon moves and skills may not work)" : " Show monsters too (weapon moves and skills may not work)") : null, b => b.id === owner(part));
     all.onchange = box.refresh;
-    return el("div", { className: "part" },
-      el("div", { className: "row" }, el("div", { className: "grow" }, el("strong", {}, title), " ",
-          el("span", { className: "soft" }, value === "own" ? (isBody ? "of the starting character" : "as on this body") : `from ${nameOf(value)}`)),
-        value === "own" ? null : el("button", { type: "button", className: "quiet", onclick: act(() => isBody ? setBody(spec.base) : setPart(part, "own")) }, isBody ? "Undo" : "Use this body's")),
+    const from = el("span", { className: "soft" });
+    const undo = el("button", { type: "button", className: "quiet", onclick: act(() => isBody ? setBody(spec.base) : setPart(part, "own")) }, isBody ? "Undo" : "Use this body's");
+    const node = el("div", { className: "part" },
+      el("div", { className: "row" }, el("div", { className: "grow" }, el("strong", {}, title), " ", from), undo),
       el("details", {}, el("summary", {}, `Take the ${part} from someone else`), box.node));
+    const draw = () => {
+      const value = look[part];
+      from.textContent = value === "own" ? (isBody ? "of the starting character" : "as on this body") : `from ${nameOf(value)}`;
+      undo.hidden = value === "own";
+      box.refresh();
+    };
+    return { node, draw };
   };
+  let partRows = null;
   const drawParts = () => {
+    if (!model) return;
     data.bases.forEach(b => searchable(b, b.name, b.title, String(b.id)));
-    parts.replaceChildren(...(model ? [partRow("body"), partRow("hair"), partRow("face")] : []));
+    if (!partRows) {
+      partRows = ["body", "hair", "face"].map(partRow);
+      parts.replaceChildren(...partRows.map(row => row.node));
+    }
+    partRows.forEach(row => row.draw());
   };
 
   const color = el("select", { onchange: e => { spec.color = Number(e.target.value); touch(); load(true); } });
@@ -506,20 +544,56 @@ function voiceSection(spec, look, touch) {
       if (!lines.length) tries.append(el("p", { className: "soft" }, spec.voice === 0 ? "The character stays silent." : "There are no lines to try in the game files."));
     } catch (error) { if (mine === turn) tries.replaceChildren(el("p", { className: "soft" }, error.message)); }
   };
-  const use = voice => { spec.voice = voice; touch(); draw(); look.drawVoice(); };
+  let box = null;
+  const use = voice => { spec.voice = voice; touch(); if (box) box.refresh(); draw(); look.drawVoice(); };
   const back = el("button", { type: "button", className: "quiet", onclick: () => use("own") }, "Use the original");
-  const box = el("details", {}, el("summary", {}, "Choose another voice"), list);
-  box.ontoggle = act(async () => {
-    if (!box.open || voices.length) return;
-    voices = (await api("/api/voices")).map(voiceText);
-    list.replaceChildren(picker(() => voices, "Search by character", v => [el("strong", {}, v.name), " ",
-      el("span", { className: "soft" }, v.id ? [v.title, `ID ${v.base}`, v.users.length && `also ${v.users.join(", ")}`].filter(Boolean).join(" · ") : "")], v => use(v.id)).node);
+  const chooser = el("details", {}, el("summary", {}, "Choose another voice"), list);
+  chooser.ontoggle = act(async () => {
+    if (!chooser.open || box) return;
+    if (!voices.length) voices = (await api("/api/voices")).map(voiceText);
+    if (box) return;
+    box = picker(() => voices, "Search by character", v => [el("strong", {}, v.name), " ",
+      el("span", { className: "soft" }, v.id ? [v.title, `ID ${v.base}`, v.users.length && `also ${v.users.join(", ")}`].filter(Boolean).join(" · ") : "")], v => use(v.id), null, v => v.id === spec.voice);
+    list.replaceChildren(box.node);
   });
   if (spec.voice !== "own") api("/api/voices").then(all => { voices = voices.length ? voices : all.map(voiceText); draw(); }, () => {});
   draw();
   return el("section", {}, el("h3", {}, "Voice"),
     el("p", { className: "soft" }, "Used wherever the game picks a line for the character. Skills made for one character can have fixed lines, which stay as they are."),
-    el("div", { className: "row" }, el("div", { className: "grow" }, now), back), tries, box);
+    el("div", { className: "row" }, el("div", { className: "grow" }, now), back), tries, chooser);
+}
+
+// The Infernal Treasure, the weapon that lets a character use Hell Mode.
+function treasureSection(spec, touch) {
+  const now = el("div", { className: "grow" }), note = el("p", { className: "soft" }), list = el("div", {});
+  let all = [], box = null;
+  const own = data.bases.find(b => b.id === spec.base);
+  const line = t => [el("strong", {}, t.name), " ", el("span", { className: "soft" }, t.users.slice(0, 3).join(", ")),
+    el("div", { className: "soft" }, [t.effect, t.charge].filter(Boolean).join(" · "))];
+  const draw = () => {
+    const id = spec.treasure === "own" ? own ? own.treasure : 0 : spec.treasure, item = all.find(t => t.id === id);
+    now.replaceChildren(...(id ? item ? line(item) : [el("strong", {}, `Treasure ${id}`)] : [el("strong", {}, "No Hell Mode")]));
+    if (spec.treasure === "own") now.append(el("div", { className: "soft" }, "as the starting character"));
+    back.hidden = spec.treasure === "own";
+    note.hidden = !id;
+    note.textContent = "Hell Mode is locked at first. Talk to the character once in the base to unlock it. What they say there is replaced by a line about it."
+      + (item && item.skill ? ` The special attack of this treasure is the skill ${item.skill}, which you can add below if you want it.` : "");
+    if (box) box.refresh();
+  };
+  const use = id => { spec.treasure = id; touch(); draw(); };
+  const back = el("button", { type: "button", className: "quiet", onclick: () => use("own") }, "Use the original");
+  api("/api/treasures").then(found => {
+    all = found.map(t => searchable(t, t.name, t.effect, t.charge, t.users.join(" ")));
+    const none = searchable({ id: 0, name: "No Hell Mode", effect: "", charge: "", users: [] }, "No Hell Mode");
+    box = picker(() => [none, ...all], "Search by treasure, effect or character", line, t => use(t.id), null,
+      t => t.id === (spec.treasure === "own" ? own ? own.treasure : 0 : spec.treasure));
+    list.replaceChildren(all.length ? box.node : el("p", { className: "soft" }, "The game's list of treasures could not be read."));
+    draw();
+  }, error => list.replaceChildren(el("p", { className: "soft" }, error.message)));
+  draw();
+  return el("section", {}, el("h3", {}, "Hell Mode"),
+    el("p", { className: "soft" }, "Comes from an Infernal Treasure. A character who already joined you keeps the treasure they have, so set this before recruiting."),
+    el("div", { className: "row" }, now, back), note, el("details", {}, el("summary", {}, "Choose a treasure"), list));
 }
 
 // The portrait or cut-in: from the 3D view, a file, or what was saved before.
@@ -606,8 +680,8 @@ function editor(id, spec, colors, baseName) {
   const actLine = a => [el("strong", {}, a.name), " ", el("span", { className: "soft" }, a.users.slice(0, 3).join(", ") + (a.users.length > 3 ? ` and ${a.users.length - 3} more` : "")), el("div", { className: "soft" }, a.help)];
 
   const main = el("div", {});
-  const mainPicker = picker(() => data.evilities.filter(e => e.id !== spec.uniqueEvility && !spec.evility.some(s => s.ID === e.id)),
-    "Search evilities", evilityLine, e => { spec.uniqueEvility = e.id; touch(); drawMain(); });
+  const mainPicker = picker(() => data.evilities.filter(e => !spec.evility.some(s => s.ID === e.id)),
+    "Search evilities", evilityLine, e => { spec.uniqueEvility = e.id; touch(); drawMain(); }, null, e => e.id === spec.uniqueEvility);
   const drawMain = () => {
     const item = byId.evility.get(spec.uniqueEvility);
     main.replaceChildren(...(item ? evilityLine(item) : [spec.uniqueEvility ? `ID ${spec.uniqueEvility}` : "None"]));
@@ -633,6 +707,7 @@ function editor(id, spec, colors, baseName) {
       ...[0, 1, 2].map(i => el("div", { style: "margin-bottom:8px" }, textField(`Description line ${i + 1}`, spec.description, i, 60)))),
     look.node,
     voiceSection(spec, look, touch),
+    treasureSection(spec, touch),
     el("section", {}, el("h3", {}, "Pictures"), el("div", { className: "pictures" }, portrait.node, cutin.node)),
     el("section", {}, el("h3", {}, "Stats"),
       el("div", { className: "group" }, el("h4", {}, "HP and SP"), numberGrid(["baseHP", "baseSP"])),

@@ -269,6 +269,11 @@ function module.main(arg, waitArg)
   local camera = CameraGet("Main")
   CameraAddLocalPos(camera, Vector3Make(0, 2, 0), FadeMake(4))
   ScreenFadeWait()
+  PostEffectPushBackup(POST_EFFECT_BACKUP)
+  local zoom = TransformMake(Vector3Make(960, 540, 0), Vector3Make(0, 0, 0), Vector3Make(1.1, 1.1, 1), ColorMake(255, 255, 255, 51), Vector3Make(960, 540, 0))
+  local blur = PostEffectCreate(RENDER_STEP_PRIMAL, "CPostEffect_Blur", zoom, {{color = 0xff0000ff}, 2, FadeMake(3)})
+  PostEffectCreate(RENDER_STEP_PRIMAL, "CPostEffect_GaussianBlur")
+  PostEffectCreate(RENDER_STEP_PRIMAL, "CPostEffect_Sepia")
   SePlay(5, 1, 1)
   CameraAddLocalPos(camera, Vector3Make(1, 0, 0), FadeMake(0))
   CameraAddLocalViewAngle(camera, -5, FadeMake(2))
@@ -281,8 +286,14 @@ function module.main(arg, waitArg)
   if arg.target[2] ~= nil then ObjectSetVisible(arg.target[2], false) end
   Wait(2)
   VoicePlayRandom(arg.baseTarget[1], VOICE_TYPE_DAMAGE, 1)
+  BattlePopupDamage(arg.battleInfo, arg.combatInfo, arg.baseTarget[1], ObjectGetPos(arg.baseTarget[1]), 30)
+  local above = ObjectGetPos(arg.baseTarget[1])
+  above.y = above.y + 2
+  BattlePopupDamage(arg.battleInfo, arg.combatInfo, arg.baseTarget[1], above, 100)
   CameraResetLocalParam(camera, FadeMake(0))
   CameraClearVib(camera)
+  BaseDelete(blur)
+  PostEffectPopBackup(POST_EFFECT_BACKUP)
   ScreenFade(RENDER_STEP_PRIMAL, 0x80ff0000, FadeMake(0))
   ScreenFade(RENDER_STEP_PRIMAL, ColorMake(255, 0, 51, 255), FadeMake(1))
   ScreenFade(RENDER_STEP_PRIMAL, Mystery(), FadeMake(1))
@@ -382,8 +393,8 @@ def evility(ident, name, help_text="", enemy=0, value=25):
             + i32(0, 0, 0) + i32(1) + effect + i32(0, 0, 0))
 
 
-def act(ident, name, *scripts):
-    return (i32(ident) + text("ACT") + i32(0) + loc(name) + loc("Hits <b>hard</b>") + i32(1, 2, len(scripts))
+def act(ident, name, *scripts, kind=0, element=-2):
+    return (i32(ident) + text("ACT") + i32(0) + loc(name) + loc("Hits <b>hard</b>") + i32(941, 1, len(scripts), 2, 0, kind, 0, element, 0)
             + b"".join(text(s) + text("main") for s in scripts) + i32(3))
 
 
@@ -411,7 +422,7 @@ HERO = dict(ID=10, enumName="CHARA_HERO", name="Hero", tribalName="Brave", refID
             personal=[0], version=100)
 MAGE = dict(HERO, ID=1011, enumName="CHARA_MAGE", name="Mage", classID=1010, helpID=1010, feature=[3],
             evility=[{"ID": 0, "learnLv": 0}], act=[{"ID": 501, "learnLv": 1}], colorID=2, jobRank=0,
-            charaRank=1, personal=[1010, 1011], uniqueEvilityID=3, modelID=101, voiceID=33,
+            charaRank=1, personal=[1010, 1011], uniqueEvilityID=3, modelID=101, voiceID=33, makaiJingiID=1, talkID=123000101,
             height=1.5, normalAttack=7)
 
 INI = ("; settings\r\n[Recruit]\r\n; caf\xe9\r\n1200=10,max\r\n;1210=11,max\r\n\r\n"
@@ -435,11 +446,14 @@ def tables(extra_characters=()):
                           evility(3, "Magic"), evility(4, "Boss only", enemy=1)]),
         "act": table([act(500, "Slash", "act_hero_01", "act_hero_01_omit"), act(501, "Fire", "act_fire_03"),
                       act(502, "Unused", "act_sword_01"), act(503, "Glow", "act_glow_03"),
-                      act(504, "Storm", "act_storm_02")]),
+                      act(504, "Storm", "act_storm_02", element=1)]),
         "se": table([i32(5) + text("SE_5") + i32(0, 0, 0, 0) + text("five.nlsd") + text("data/se/") + i32(100, 0, 0)]),
         "voice": table([voice(7, 1), voice(8, 1), voice(20, 33, 0, 41), voice(21, 33, 0), voice(22, 1, 0), voice(23, 33, 18)]),
         "voicetype": table([i32(0) + text("VOICE_TYPE_ATTACK1") + text("") + i32(0), i32(1) + text("VOICE_TYPE_ATTACK2") + text(""),
                             i32(18) + text("VOICE_TYPE_DAMAGE") + text("")]),
+        "makaijingi": table([i32(n) + text("JINGI") + text("") + loc(effect) + loc("Hit things") + i32(6000 + n, skill, 40 + n, 1, 2000, 0, 0, 0, 0)
+                             for n, effect, skill in ((1, "ATK +100%", 500), (2, "DEF +50%", 502))]),
+        "item": table([i32(41) + text("ITEM") + i32(-1) + text("") + loc("Big Axe") + i32(1, 2, 3)]),
         "wish": table([i32(1200) + text("W") + loc("Recruit") + i32(1)]),
     }
 
